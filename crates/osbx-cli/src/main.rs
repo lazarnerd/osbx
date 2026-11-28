@@ -430,6 +430,14 @@ enum ComposeCmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Pull the latest OCI images and kits referenced by selected sandboxes
+    Pull {
+        /// Continue pulling remaining images if one fails
+        #[arg(long)]
+        ignore_pull_failures: bool,
+        /// Specific sandbox key(s) (default: all active)
+        sandboxes: Vec<String>,
+    },
     /// Stop (and with --rm, remove) sandboxes defined in the compose file
     Down {
         /// Remove the sandboxes and their disks (runs pre_remove host hooks first)
@@ -865,6 +873,21 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
         )),
         Cmd::Compose {
             opts,
+            command:
+                ComposeCmd::Pull {
+                    ignore_pull_failures,
+                    sandboxes,
+                },
+        } => done(l::compose_pull(
+            &opts.files,
+            &opts.profiles,
+            &opts.args,
+            opts.no_user_base,
+            ignore_pull_failures,
+            &sandboxes,
+        )),
+        Cmd::Compose {
+            opts,
             command: ComposeCmd::Down { rm, sandboxes },
         } => done(l::compose_down(
             &opts.files,
@@ -929,6 +952,7 @@ fn main() -> ExitCode {
             | Cmd::Compose {
                 command: ComposeCmd::Up { .. }
                     | ComposeCmd::Run { .. }
+                    | ComposeCmd::Pull { .. }
                     | ComposeCmd::Down { .. }
                     | ComposeCmd::Ps,
                 ..

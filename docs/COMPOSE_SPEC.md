@@ -39,6 +39,7 @@ sandboxes:
 |---|---|
 | `osbx compose [-f FILE]... [--profile P]... [--arg K=V]... up [-d] [-y\|--yes] [SANDBOX...]` | Create and start selected sandboxes (shows plan and asks for approval when any sandbox is new or changed unless `-y`; attaches automatically when one sandbox is active unless `-d`) |
 | `osbx compose run [-y\|--yes] [SANDBOX] [-- CMD...]` | Create/start one sandbox (shows plan and asks for approval when new or changed unless `-y`) and attach (or run `CMD`) |
+| `osbx compose pull [--ignore-pull-failures] [SANDBOX...]` | Pull/refresh the latest OCI base images and OCI kits referenced by selected sandboxes |
 | `osbx compose down [--rm] [SANDBOX...]` | Stop sandboxes (with `--rm`, runs `pre_remove` hooks and deletes disks) |
 | `osbx compose ps` | Show status and active profiles for sandboxes declared in the file |
 | `osbx compose plan` / `check` | Offline validation and dry-run summary (mounts, kits, capabilities, firewall, granted credentials & host-store status, hooks) |

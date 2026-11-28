@@ -39,6 +39,7 @@ uds_windows = "1"
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
+sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 
 [lints.rust]

@@ -39,10 +39,14 @@ fn client() -> &'static Client {
     C.get_or_init(|| Client::new(&home().join("oci")))
 }
 
+fn resolved_cache() -> &'static Mutex<HashMap<String, Image>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Image>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 /// Resolve (and remember for this process) an image with the native client.
 fn resolved(image: &str) -> io::Result<Image> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Image>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = resolved_cache();
     if let Some(i) = cache.lock().unwrap().get(image) {
         return Ok(i.clone());
     }
@@ -54,6 +58,82 @@ fn resolved(image: &str) -> io::Result<Image> {
         .map_err(|e| io::Error::new(e.kind(), format!("{image}: {e}")))?;
     cache.lock().unwrap().insert(image.to_owned(), i.clone());
     Ok(i)
+}
+
+/// Outcome of pulling (or refreshing) an OCI image reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullOutcome {
+    /// Previous short image ID if the image was already cached locally before pulling.
+    pub old_id: Option<String>,
+    /// Short image ID after pulling.
+    pub new_id: String,
+}
+
+impl PullOutcome {
+    /// Whether an already-cached image moved to a different digest.
+    pub fn updated(&self) -> bool {
+        self.old_id.as_deref().is_some_and(|old| old != self.new_id)
+    }
+}
+
+/// Whether `image` is already cached locally (in `$OSBX_HOME/oci` or the local Docker daemon).
+pub fn is_cached(image: &str) -> bool {
+    if use_docker() {
+        osbx_image::image_present(image)
+    } else {
+        client().has_ref(image)
+    }
+}
+
+/// Force-pull the latest manifest and layers for `image` from its registry, updating the local
+/// cache so subsequent sandbox creates pick up new digests.
+pub fn pull(image: &str) -> io::Result<PullOutcome> {
+    if use_docker() {
+        let old_id = osbx_image::image_present(image)
+            .then(|| docker_image_id(image).ok())
+            .flatten();
+        let st = Command::new("docker")
+            .args(["pull", "--platform", "linux/amd64", image])
+            .status()?;
+        if !st.success() {
+            return Err(io::Error::other(format!("docker pull {image} failed")));
+        }
+        let new_id = docker_image_id(image)?;
+        return Ok(PullOutcome { old_id, new_id });
+    }
+    let old_id = if client().has_ref(image) {
+        client()
+            .resolve(image, false)
+            .ok()
+            .map(|img| img.short_id())
+    } else {
+        None
+    };
+    let img = client()
+        .resolve(image, true)
+        .map_err(|e| io::Error::new(e.kind(), format!("{image}: {e}")))?;
+    for layer in &img.layers {
+        client()
+            .layer_path(&img, layer)
+            .map_err(|e| io::Error::new(e.kind(), format!("{image}: {e}")))?;
+    }
+    let new_id = img.short_id();
+    resolved_cache()
+        .lock()
+        .unwrap()
+        .insert(image.to_owned(), img);
+    Ok(PullOutcome { old_id, new_id })
+}
+
+fn docker_image_id(image: &str) -> io::Result<String> {
+    let id = docker_json(&["image", "inspect", "--format", "{{json .Id}}", image])?;
+    Ok(id
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(16)
+        .collect())
 }
 
 fn docker_json(args: &[&str]) -> io::Result<serde_json::Value> {
@@ -85,14 +165,7 @@ pub fn image_id(image: &str) -> io::Result<String> {
         return Ok(resolved(image)?.short_id());
     }
     docker_pull_if_missing(image)?;
-    let id = docker_json(&["image", "inspect", "--format", "{{json .Id}}", image])?;
-    Ok(id
-        .as_str()
-        .unwrap_or("")
-        .trim_start_matches("sha256:")
-        .chars()
-        .take(16)
-        .collect())
+    docker_image_id(image)
 }
 
 /// Entrypoint+Cmd, Env, User and WorkingDir from the image config.

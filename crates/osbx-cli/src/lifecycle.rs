@@ -1261,6 +1261,7 @@ fn ensure_started_spec(
     let (name, opts) = spec_to_create_opts(project, key, spec, base_dir, explicit_runtime_name)?;
     let existed = sandbox_dir(&name).join("sandbox.json").exists();
     if !existed {
+        apply_pull_policy(spec)?;
         create(&CreateOpts {
             name: Some(name.clone()),
             ..opts
@@ -1522,6 +1523,116 @@ pub fn compose_run(
     let rname = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
     let name = ensure_started_spec(&loaded.project, key, spec, &loaded.dir, Some(rname))?;
     attach_spec(&name, spec, command)
+}
+
+/// Collect unique OCI image and kit references declared by `selected` sandboxes in order.
+fn collect_compose_images(selected: &[(&str, &osbx_spec::SandboxSpec)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |img: String| {
+        if !out.contains(&img) {
+            out.push(img);
+        }
+    };
+    for (_, spec) in selected {
+        if spec.template.is_some() {
+            continue;
+        }
+        if let Some(img) = &spec.image {
+            push_unique(img.clone());
+        }
+        let mut has_oci_kit = false;
+        for k in &spec.kits {
+            if k.kind == osbx_spec::KitSourceKind::Oci {
+                has_oci_kit = true;
+                push_unique(k.source.clone());
+            }
+        }
+        if spec.image.is_none() && !has_oci_kit {
+            push_unique(image_for(&spec.agent));
+        }
+    }
+    out
+}
+
+/// Apply `spec.pull_policy` (`always`, `never`, or default `missing`) before creating a sandbox.
+fn apply_pull_policy(spec: &osbx_spec::SandboxSpec) -> io::Result<()> {
+    match spec.pull_policy.unwrap_or(osbx_spec::PullPolicy::Missing) {
+        osbx_spec::PullPolicy::Missing => Ok(()),
+        osbx_spec::PullPolicy::Always => {
+            for img in collect_compose_images(&[("", spec)]) {
+                eprintln!("pulling {img} ...");
+                let out = crate::images::pull(&img)?;
+                if out.updated() {
+                    eprintln!(
+                        "  updated {img} ({} -> {})",
+                        out.old_id.as_deref().unwrap_or("?"),
+                        out.new_id
+                    );
+                }
+            }
+            Ok(())
+        }
+        osbx_spec::PullPolicy::Never => {
+            for img in collect_compose_images(&[("", spec)]) {
+                if !crate::images::is_cached(&img) {
+                    return Err(io::Error::other(format!(
+                        "image {img:?} is not cached locally and pull_policy is \"never\"; run `osbx compose pull` first"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `osbx compose pull [--ignore-pull-failures] [SANDBOX...]`: refresh OCI base images and
+/// OCI kits declared in `osbx-compose.yml` from their registries.
+pub fn compose_pull(
+    files: &[PathBuf],
+    profiles: &[String],
+    cli_args: &[String],
+    no_user_base: bool,
+    ignore_pull_failures: bool,
+    requested: &[String],
+) -> io::Result<()> {
+    let loaded = crate::compose::load(files, cli_args, no_user_base).map_err(io::Error::other)?;
+    let selected = crate::compose::select_sandboxes(&loaded.project, profiles, requested)
+        .map_err(io::Error::other)?;
+    let images = collect_compose_images(&selected);
+    if images.is_empty() {
+        println!("no OCI images or kits to pull");
+        return Ok(());
+    }
+    let mut any_updated = false;
+    for img in &images {
+        eprintln!("pulling {img} ...");
+        match crate::images::pull(img) {
+            Ok(out) => {
+                if out.old_id.is_none() {
+                    println!("pulled {img} ({})", out.new_id);
+                } else if out.updated() {
+                    any_updated = true;
+                    println!(
+                        "updated {img} ({} -> {})",
+                        out.old_id.as_deref().unwrap_or("?"),
+                        out.new_id
+                    );
+                } else {
+                    println!("up to date {img} ({})", out.new_id);
+                }
+            }
+            Err(e) if ignore_pull_failures => {
+                eprintln!("warning: failed to pull {img}: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if any_updated {
+        eprintln!(
+            "note: existing sandboxes keep their current rootfs until recreated (`osbx compose down --rm && osbx compose up`)"
+        );
+    }
+    Ok(())
 }
 
 /// `osbx compose down [--rm] [SANDBOX...]`: stop (and optionally remove) sandboxes from
