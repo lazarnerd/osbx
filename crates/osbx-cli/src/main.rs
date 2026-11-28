@@ -32,7 +32,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "osbx",
-    version,
+    version = env!("OSBX_BUILD_VERSION"),
     about = "Open sandbox runtime for coding agents"
 )]
 struct Cli {

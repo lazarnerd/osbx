@@ -104,7 +104,7 @@ osbx vmm probe --run-guest                    # or: flatpak run io.github.lazarn
 
 To **upgrade locally** after pulling new commits, re-run `./scripts/build-flatpak.sh --install`—it exports a new commit to the local OSTree repo and runs `flatpak update --user`, preserving sandboxes in `~/.var/app/io.github.lazarnerd.osbx/data/osbx`.
 
-To **publish upgrades on any machine**, enable GitHub Pages (**Source: GitHub Actions**). The [`flatpak`](.github/workflows/flatpak.yml) workflow triggers on version tags (`v*`, e.g. `v0.1.0`) or manual dispatch, publishing the OSTree repo at `https://lazarnerd.github.io/osbx/flatpak-repo` and attaching `osbx-<ver>-x86_64.flatpak` to the GitHub Release.
+To **publish upgrades on any machine**, enable GitHub Pages (**Source: GitHub Actions**). The [`release`](.github/workflows/release.yml) workflow triggers when you publish a GitHub Release (e.g. tag `v0.1.0`) or via manual dispatch—stamping the tag version into `osbx --version` without a version-bump PR, building the `.deb` and Flatpak packages in parallel independent jobs, attaching them to the GitHub Release, and deploying the Flatpak OSTree repo to `https://lazarnerd.github.io/osbx/flatpak-repo`.
 
 </details>
 

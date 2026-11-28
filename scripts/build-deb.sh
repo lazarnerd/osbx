@@ -9,6 +9,7 @@
 #   --assets-dir DIR     Guest assets directory (default: <repo>/guest/assets).
 #   --output DIR         Output directory for the .deb package (default: <repo>/dist/deb).
 #   --arch ARCH          Debian architecture (default: `dpkg --print-architecture`, e.g. amd64).
+#   --version VER        Package version (default: $OSBX_VERSION, exact v* git tag, or Cargo.toml).
 #
 # Outputs in <output>:
 #   osbx_<version>_<arch>.deb    Installable Debian package (`/usr/bin/osbx` + `/usr/share/osbx/guest`)
@@ -23,6 +24,7 @@ INSTALL=0
 SKIP_BUILD=0
 REBUILD_ASSETS=0
 DEB_ARCH=""
+VERSION="${OSBX_VERSION:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,7 +34,8 @@ while [ $# -gt 0 ]; do
     --assets-dir)     ASSETS="${2:?--assets-dir needs a directory}"; shift ;;
     --output)         OUT="${2:?--output needs a directory}"; shift ;;
     --arch)           DEB_ARCH="${2:?--arch needs an architecture}"; shift ;;
-    -h|--help)        sed -n '2,15p' "$0"; exit 0 ;;
+    --version)        VERSION="${2:?--version needs a version}"; shift ;;
+    -h|--help)        sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -52,8 +55,18 @@ if [ -z "$DEB_ARCH" ]; then
   fi
 fi
 
-VERSION=$(awk -F'"' '/^version *=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")
+if [ -z "$VERSION" ]; then
+  VERSION=$(git -C "$REPO_ROOT" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+fi
+if [ -z "$VERSION" ]; then
+  VERSION=$(awk -F'"' '/^version *=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")
+fi
+VERSION="${VERSION#v}"
 [ -n "$VERSION" ] || VERSION="0.0.1"
+if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+~:-]*$ ]]; then
+  echo "error: invalid Debian package version '$VERSION' (must start with a digit)" >&2
+  exit 2
+fi
 
 if [ "$REBUILD_ASSETS" = 1 ]; then
   echo "==> rebuilding guest assets"
@@ -71,7 +84,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BIN="$TARGET_DIR/release/osbx"
 if [ "$SKIP_BUILD" = 0 ]; then
   echo "==> building osbx $VERSION (release)"
-  ( cd "$REPO_ROOT" && cargo build --release -p osbx-cli )
+  ( cd "$REPO_ROOT" && OSBX_VERSION="$VERSION" cargo build --release -p osbx-cli )
 fi
 [ -x "$BIN" ] || { echo "error: $BIN not found (omit --skip-build)" >&2; exit 1; }
 

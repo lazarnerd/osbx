@@ -16,6 +16,7 @@
 #   --branch NAME        Flatpak branch (default: stable).
 #   --gpg-sign KEYID     Optional GPG key ID to sign the OSTree repo and bundle.
 #   --gpg-homedir DIR    Optional GPG homedir for --gpg-sign.
+#   --version VER        Package version (default: $OSBX_VERSION, exact v* git tag, or Cargo.toml).
 #
 # Outputs in <output>:
 #   repo/                                 OSTree Flatpak repository (sync to GitHub Pages / static host)
@@ -42,6 +43,7 @@ REBUILD_ASSETS=0
 REPO_URL=""
 GPG_SIGN=""
 GPG_HOMEDIR=""
+VERSION="${OSBX_VERSION:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,7 +58,8 @@ while [ $# -gt 0 ]; do
     --branch)         BRANCH="${2:?--branch needs a branch}"; shift ;;
     --gpg-sign)       GPG_SIGN="${2:?--gpg-sign needs a key id}"; shift ;;
     --gpg-homedir)    GPG_HOMEDIR="${2:?--gpg-homedir needs a dir}"; shift ;;
-    -h|--help)        sed -n '2,24p' "$0"; exit 0 ;;
+    --version)        VERSION="${2:?--version needs a version}"; shift ;;
+    -h|--help)        sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -71,8 +74,18 @@ if ! flatpak info "$RUNTIME//$RUNTIME_VER" >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION=$(awk -F'"' '/^version *=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")
+if [ -z "$VERSION" ]; then
+  VERSION=$(git -C "$REPO_ROOT" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+fi
+if [ -z "$VERSION" ]; then
+  VERSION=$(awk -F'"' '/^version *=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")
+fi
+VERSION="${VERSION#v}"
 [ -n "$VERSION" ] || VERSION="0.0.1"
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+~-]+$ ]]; then
+  echo "error: invalid Flatpak version '$VERSION'" >&2
+  exit 2
+fi
 
 if [ "$REBUILD_ASSETS" = 1 ]; then
   echo "==> rebuilding guest assets"
@@ -91,7 +104,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BIN="$TARGET_DIR/release/osbx"
 if [ "$SKIP_BUILD" = 0 ]; then
   echo "==> building osbx $VERSION (release)"
-  ( cd "$REPO_ROOT" && cargo build --release -p osbx-cli )
+  ( cd "$REPO_ROOT" && OSBX_VERSION="$VERSION" cargo build --release -p osbx-cli )
 fi
 [ -x "$BIN" ] || { echo "error: $BIN not found (omit --skip-build)" >&2; exit 1; }
 
