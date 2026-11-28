@@ -2,7 +2,9 @@
 //! and the plan approval gate on `osbx compose up`, `osbx compose run`, and `osbx env run`.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(any(target_os = "linux", windows))]
+use std::process::Stdio;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
