@@ -37,12 +37,13 @@ sandboxes:
 
 | Command | What it does |
 |---|---|
-| `osbx compose [-f FILE]... [--profile P]... [--arg K=V]... up [-d] [SANDBOX...]` | Create and start selected sandboxes (attaches automatically when one sandbox is active unless `-d`) |
-| `osbx compose run [SANDBOX] [-- CMD...]` | Create/start one sandbox and attach (or run `CMD`) |
+| `osbx compose [-f FILE]... [--profile P]... [--arg K=V]... up [-d] [-y\|--yes] [SANDBOX...]` | Create and start selected sandboxes (shows plan and asks for approval when any sandbox is new or changed unless `-y`; attaches automatically when one sandbox is active unless `-d`) |
+| `osbx compose run [-y\|--yes] [SANDBOX] [-- CMD...]` | Create/start one sandbox (shows plan and asks for approval when new or changed unless `-y`) and attach (or run `CMD`) |
 | `osbx compose down [--rm] [SANDBOX...]` | Stop sandboxes (with `--rm`, runs `pre_remove` hooks and deletes disks) |
 | `osbx compose ps` | Show status and active profiles for sandboxes declared in the file |
-| `osbx compose plan` / `check` | Offline validation and dry-run summary (mounts, kits, capabilities, firewall, hooks) |
+| `osbx compose plan` / `check` | Offline validation and dry-run summary (mounts, kits, capabilities, firewall, granted credentials & host-store status, hooks) |
 | `osbx compose config [--json]` | Render the compiled canonical `osbx-spec` IR (YAML or JSON) |
+| `osbx env run [-y\|--yes] [FILE] [-- CMD...]` | Create/start an `sbxenv.yaml` sandbox (requires plan approval when new or changed unless `-y`) |
 | `osbx env config [FILE] [--json]` | Render the same canonical `osbx-spec` IR from an `sbxenv.yaml` |
 
 ## File Discovery & Layering
@@ -107,5 +108,5 @@ String scalars support structural Docker Compose interpolation (values never inj
       - "169.254.169.254"
   ```
   > **Precedence**: Explicit `deny` rules always beat `allow` rules (see `osbx-policy`). To allow only specific domains, set `default: deny` and list them under `allow:`. Always quote wildcards like `"*.com"` in YAML.
-- **Attachments**: `secrets` (`name` or `{ source, required }`), `registries`, `mcp`.
+- **Attachments**: `secrets` (`name` or `{ source, required }`), `registries`, `mcp`. Secret names may use `<service>:<account>` (e.g. `anthropic:personal`, `anthropic:work`) to grant multiple host-owned subscriptions to the same sandbox; inside the sandbox, processes select a granted slot via `HTTPS_PROXY=http://<account>@127.0.0.1:3128` (`Proxy-Authorization: Basic`), while ungranted accounts are never injected or saved. `osbx compose plan` lists every granted credential alongside its target domains and host store status, and `osbx compose up` / `compose run` / `env run` require plan approval whenever a sandbox is new or its compiled spec changed.
 - **Hooks**: `hooks: { initialize, post_create, pre_remove, guest: { files, install, startup } }`. Host hooks run with the user's privileges and are surfaced by `osbx compose plan`.

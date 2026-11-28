@@ -1,0 +1,139 @@
+# Development environments for working on `osbx` itself (using `osbx compose`).
+#
+# Quick start (Ubuntu 24.04 shell sandbox with persistent Cargo & sccache volumes):
+#   osbx compose plan                           # offline validation & dry-run summary
+#   osbx compose up                             # create, start, and attach to `osbx-dev`
+#   bash dev/sandbox-setup.sh                   # (inside, first time) install Rust + build deps
+#
+# Nested KVM sandbox (for VMM / microVM E2E tests and native rootfs builds):
+#   osbx compose run dev-kvm                    # requires host nested KVM (`osbx vmm probe`)
+#
+# Claude Code agent sandboxes (uses `dev/kits/host-state` for sessions + build caches):
+#   osbx compose run claude                     # Claude Code without KVM
+#   osbx compose run claude-kvm                 # Claude Code with nested KVM (`kvm@1`)
+#
+# Windows guest testing (`osbx-agent.exe`, file-sharing backends, RDP):
+#   osbx compose --profile windows up -d        # starts `osbx-windows`, forwards 127.0.0.1:3389
+#   osbx compose --profile windows --arg windows_template=win-server-2025-core up -d
+#
+# Workspace isolation (keep host repo read-only at /run/sandbox/source or C:\mnt\source):
+#   osbx compose --arg workspace_mode=clone up
+#
+# Stop (keeps root disk and named volumes) or remove sandboxes:
+#   osbx compose down                           # stop active sandboxes
+#   osbx compose down --rm                      # stop and delete sandbox root disks
+#
+# Put personal overrides (e.g. cpus/memory/secrets) in git-ignored `osbx-compose.override.yml`.
+
+version: "1"
+name: osbx
+
+args:
+  workspace_mode:
+    description: "How the osbx repository is mounted into sandboxes (`direct` or `clone`)"
+    default: direct
+    enum: [direct, clone]
+  image:
+    description: "Base OCI image for the Linux shell development sandboxes"
+    default: "ubuntu:24.04"
+  windows_template:
+    description: "Windows base template built with `osbx windows build-base` (`windows` profile)"
+    default: win11
+  rdp_port:
+    description: "Localhost TCP port forwarded to guest RDP (3389) in the `windows` profile"
+    default: "3389"
+    pattern: "[0-9]+"
+
+# Persistent build caches managed under `$OSBX_HOME/volumes/osbx_*` (survive `compose down --rm`).
+volumes:
+  cargo-registry: {}
+  cargo-git: {}
+  sccache: {}
+
+firewalls:
+  osbx-dev:
+    # `balanced` already allows crates.io, rustup, Ubuntu/Debian apt repos, GitHub,
+    # Docker Hub/GHCR, and AI provider APIs.
+    default: balanced
+    allow:
+      - release-assets.githubusercontent.com
+      - flathub.org
+      - dl.flathub.org
+    deny:
+      - "169.254.169.254"
+
+  windows-dev:
+    allow:
+      - "*.microsoft.com"
+      - "*.windowsupdate.com"
+      - "*.nuget.org"
+
+sandboxes:
+  # Default Linux development sandbox (works on any KVM/WHP host, even without nested KVM).
+  dev:
+    agent: shell
+    image: "${image}"
+    cpus: 4
+    memory: 8G
+    disk: 40G
+    workspace:
+      path: "${OSBX_PROJECT_DIR}"
+      mode: "${workspace_mode}"
+    volumes:
+      - cargo-registry:/root/.cargo/registry
+      - cargo-git:/root/.cargo/git
+      - sccache:/root/.cache/sccache
+    environment:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_DIR: /root/.cache/sccache
+      SCCACHE_CACHE_SIZE: 20G
+      RUST_BACKTRACE: "1"
+    firewall:
+      extends: [osbx-dev]
+    capabilities:
+      kvm: true
+
+  # Claude Code agent sandbox with host-persisted sessions and Cargo/sccache caches.
+  claude:
+    profiles: [claude]
+    agent: claude
+    cpus: 4
+    memory: 8G
+    disk: 40G
+    workspace:
+      path: "${OSBX_PROJECT_DIR}"
+      mode: "${workspace_mode}"
+    kits:
+      - source: ./dev/kits/host-state
+    environment:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_DIR: /home/agent/.cache/sccache
+      SCCACHE_CACHE_SIZE: 20G
+      RUST_BACKTRACE: "1"
+    firewall:
+      extends: [osbx-dev]
+
+  # Claude Code agent sandbox with nested KVM (`kvm@1`) enabled.
+  claude-kvm:
+    extends: claude
+    profiles: [claude-kvm]
+    capabilities:
+      kvm: true
+
+  # Windows guest sandbox for testing `osbx-agent.exe`, file-sharing backends, and RDP.
+  windows:
+    profiles: [windows]
+    template: "${windows_template}"
+    cpus: 4
+    memory: 8G
+    workspace:
+      path: "${OSBX_PROJECT_DIR}"
+      mode: "${workspace_mode}"
+    ports:
+      - "127.0.0.1:${rdp_port}:3389/tcp"
+    capabilities:
+      ssh_agent:
+        enabled: true
+        required: false
+    firewall:
+      extends: [osbx-dev, windows-dev]

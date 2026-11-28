@@ -248,6 +248,15 @@ pub struct Record {
     /// Attach an emulated CRB vTPM 2.0 device (`0xFED4_0000`, Windows UEFI guests).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vtpm: bool,
+    /// Optional explicit allowlist of granted credentials/subscriptions (e.g.
+    /// `["anthropic:personal", "anthropic:work", "openai"]`). When `Some`, the host proxy
+    /// injects/saves only credentials matching this allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_secrets: Option<Vec<String>>,
+    /// Deterministic fingerprint of the last approved `osbx-spec::SandboxSpec` (used by
+    /// `compose up`/`run` and `env run` to require plan approval on new or changed sandboxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_hash: Option<String>,
     /// Unix seconds.
     pub created: u64,
 }

@@ -41,21 +41,45 @@ use tokio_rustls::TlsAcceptor;
 /// Body type used for every response.
 pub type Body = BoxBody<Bytes, hyper::Error>;
 
-/// Credentials the proxy may inject, per destination host.
+/// Credentials the proxy may inject, per destination host (and optional per-request account
+/// selected via the `Proxy-Authorization` Basic username, e.g. `HTTPS_PROXY=http://work@127.0.0.1:3128`).
 pub trait Credentials: Send + Sync {
     /// Injection rules and the real secret for `host`, if a credential is bound to it.
     fn for_host(&self, host: &str) -> Option<(Vec<InjectRule>, String)>;
+
+    /// Account-scoped secret lookup (defaults to ignoring `account` and calling [`Self::for_host`]).
+    fn for_host_account(
+        &self,
+        host: &str,
+        _account: Option<&str>,
+    ) -> Option<(Vec<InjectRule>, String)> {
+        self.for_host(host)
+    }
 
     /// OAuth handled by the proxy for `host` (its token endpoint or one of its resource hosts).
     fn oauth_for_host(&self, _host: &str) -> Option<OAuthSpec> {
         None
     }
+    /// Account-scoped OAuth lookup (defaults to [`Self::oauth_for_host`]).
+    fn oauth_for_host_account(&self, host: &str, _account: Option<&str>) -> Option<OAuthSpec> {
+        self.oauth_for_host(host)
+    }
+
     /// The real tokens stored on the host for an OAuth service.
     fn oauth_tokens(&self, _service: &str) -> Option<OAuthTokens> {
         None
     }
+    /// Account-scoped OAuth token lookup (defaults to [`Self::oauth_tokens`]).
+    fn oauth_tokens_account(&self, service: &str, _account: Option<&str>) -> Option<OAuthTokens> {
+        self.oauth_tokens(service)
+    }
+
     /// Store tokens captured from a token-endpoint response.
     fn oauth_save(&self, _service: &str, _tokens: &OAuthTokens) {}
+    /// Account-scoped OAuth token save (defaults to [`Self::oauth_save`]).
+    fn oauth_save_account(&self, service: &str, _account: Option<&str>, tokens: &OAuthTokens) {
+        self.oauth_save(service, tokens);
+    }
 }
 
 /// A `credential@1` OAuth presentation: the guest only ever sees the sentinels; the proxy
@@ -294,15 +318,77 @@ impl ProxyConfig {
         }
     }
 
-    fn must_intercept(&self, host: &str, port: u16) -> bool {
-        self.credentials.for_host(host).is_some()
-            || self.credentials.oauth_for_host(host).is_some()
+    fn must_intercept(&self, host: &str, port: u16, account: Option<&str>) -> bool {
+        self.credentials.for_host_account(host, account).is_some()
+            || self
+                .credentials
+                .oauth_for_host_account(host, account)
+                .is_some()
             || self
                 .policy
                 .read()
                 .unwrap()
                 .needs_http_inspection(&self.sandbox, host, port)
     }
+}
+
+/// Extract an optional account/subscription name from `Proxy-Authorization: Basic <b64>`
+/// (the username part of `HTTPS_PROXY=http://<account>@127.0.0.1:3128`).
+fn parse_proxy_account(req: &Request<Incoming>) -> Option<String> {
+    let raw = req
+        .headers()
+        .get(hyper::header::PROXY_AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let b64 = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?
+        .trim();
+    let decoded = decode_base64(b64)?;
+    let text = String::from_utf8(decoded).ok()?;
+    let user = text.split(':').next()?.trim();
+    if user.is_empty()
+        || user.len() > 64
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(user.to_owned())
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Serve the proxy protocol on one already-connected stream (a TCP socket, or a vsock stream
@@ -372,13 +458,14 @@ async fn connect(cfg: Arc<ProxyConfig>, req: Request<Incoming>) -> Response<Body
         auth.host().trim_matches(['[', ']']).to_ascii_lowercase(),
         auth.port_u16().unwrap_or(443),
     );
+    let account = parse_proxy_account(&req);
     if let Verdict::Block(m) = cfg.decide_connect(&host, port) {
         return reply(StatusCode::FORBIDDEN, &m);
     }
-    if cfg.must_intercept(&host, port) {
+    if cfg.must_intercept(&host, port, account.as_deref()) {
         tokio::spawn(async move {
             if let Ok(up) = hyper::upgrade::on(req).await {
-                let _ = intercept(cfg, TokioIo::new(up), host, port).await;
+                let _ = intercept(cfg, TokioIo::new(up), host, port, account).await;
             }
         });
     } else {
@@ -402,15 +489,21 @@ async fn connect(cfg: Arc<ProxyConfig>, req: Request<Incoming>) -> Response<Body
     Response::new(empty())
 }
 
-async fn intercept<I>(cfg: Arc<ProxyConfig>, io: I, host: String, port: u16) -> Result<(), String>
+async fn intercept<I>(
+    cfg: Arc<ProxyConfig>,
+    io: I,
+    host: String,
+    port: u16,
+    account: Option<String>,
+) -> Result<(), String>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let acceptor = TlsAcceptor::from(cfg.ca.server_config(&host)?);
     let tls = acceptor.accept(io).await.map_err(|e| e.to_string())?;
     let svc = service_fn(move |req| {
-        let (cfg, host) = (cfg.clone(), host.clone());
-        async move { Ok::<_, Infallible>(inspected(cfg, host, port, req).await) }
+        let (cfg, host, account) = (cfg.clone(), host.clone(), account.clone());
+        async move { Ok::<_, Infallible>(inspected(cfg, host, port, account, req).await) }
     });
     server1::Builder::new()
         .serve_connection(TokioIo::new(tls), svc)
@@ -423,6 +516,7 @@ async fn inspected(
     cfg: Arc<ProxyConfig>,
     host: String,
     port: u16,
+    account: Option<String>,
     req: Request<Incoming>,
 ) -> Response<Body> {
     // The CONNECT target decides policy and credentials. A different inner Host header is
@@ -461,18 +555,33 @@ async fn inspected(
                 .map(|v| (n.as_str().to_owned(), v.to_owned()))
         })
         .collect();
-    if let Some((rules, secret)) = cfg.credentials.for_host(&host) {
+    if let Some((rules, secret)) = cfg.credentials.for_host_account(&host, account.as_deref()) {
         inject(&rules, &host, &secret, &mut headers);
     }
-    if let Some(spec) = cfg.credentials.oauth_for_host(&host) {
+    if let Some(spec) = cfg
+        .credentials
+        .oauth_for_host_account(&host, account.as_deref())
+    {
         if host == spec.token_host
             && req.method() == Method::POST
             && req.uri().path() == spec.token_path
         {
-            return oauth_token_exchange(&cfg, &host, port, &spec, req, headers).await;
+            return oauth_token_exchange(
+                &cfg,
+                &host,
+                port,
+                &spec,
+                account.as_deref(),
+                req,
+                headers,
+            )
+            .await;
         }
         // a resource host: the guest's placeholder bearer becomes the real access token
-        if let Some(t) = cfg.credentials.oauth_tokens(&spec.service) {
+        if let Some(t) = cfg
+            .credentials
+            .oauth_tokens_account(&spec.service, account.as_deref())
+        {
             let placeholder = format!("Bearer {}", spec.access_sentinel);
             for (n, v) in &mut headers {
                 if n.eq_ignore_ascii_case("authorization") && *v == placeholder {
@@ -497,6 +606,7 @@ async fn oauth_token_exchange(
     host: &str,
     port: u16,
     spec: &OAuthSpec,
+    account: Option<&str>,
     req: Request<Incoming>,
     mut headers: Vec<(String, String)>,
 ) -> Response<Body> {
@@ -508,7 +618,7 @@ async fn oauth_token_exchange(
         return reply(StatusCode::PAYLOAD_TOO_LARGE, "token request too large");
     };
     let raw = collected.to_bytes();
-    let stored = cfg.credentials.oauth_tokens(&spec.service);
+    let stored = cfg.credentials.oauth_tokens_account(&spec.service, account);
     let real_refresh = stored.as_ref().and_then(|t| t.refresh_token.clone());
     let is_json = headers
         .iter()
@@ -601,8 +711,9 @@ async fn oauth_token_exchange(
             .and_then(|s| s.as_str())
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
-        cfg.credentials.oauth_save(
+        cfg.credentials.oauth_save_account(
             &spec.service,
+            account,
             &OAuthTokens {
                 access_token: access,
                 refresh_token: refresh,

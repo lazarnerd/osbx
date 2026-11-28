@@ -14,6 +14,10 @@ rustc-ice-*.txt
 # Project skills, reproducible via dev/install-skills.sh (commit-pinned in dev/skills.conf)
 /.claude/skills
 
+# Local compose overrides (per-developer customization)
+/osbx-compose.override.yml
+/osbx-compose.override.yaml
+
 # Editors
 *.swp
 .idea/
