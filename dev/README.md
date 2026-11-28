@@ -1,10 +1,33 @@
-# osbx development environment (Docker `sbx`)
+# osbx development environment
 
 Everything needed to rebuild the development sandbox for working on osbx on a new machine
-(target host: **Ubuntu 24.04+ with KVM**; on Windows use `host-setup.ps1`).
+(target host: **Ubuntu 24.04+ with KVM**; on Windows use `osbx compose` or `host-setup.ps1`).
 
 This is contributor tooling only; it is not part of the osbx runtime. To install osbx
 itself see the top-level `README.md` (`scripts/install-osbx.ps1` on Windows).
+
+## Using `osbx compose` (recommended)
+
+The repository root includes [`osbx-compose.yml`](../osbx-compose.yml) with persistent managed
+Cargo/sccache volumes, balanced+osbx firewall rules, and profiles for nested KVM, Claude Code,
+and Windows guest testing:
+
+```bash
+osbx compose plan                           # offline check & dry-run summary
+osbx compose up                             # Ubuntu 24.04 shell sandbox (`osbx-dev`)
+# inside the sandbox (first time):
+bash dev/sandbox-setup.sh
+
+osbx compose run dev-kvm                    # Linux sandbox with nested KVM (`kvm@1`)
+osbx compose run claude                     # Claude Code sandbox (`dev/kits/host-state`)
+osbx compose run claude-kvm                 # Claude Code sandbox with nested KVM
+osbx compose --profile windows up -d        # Windows guest testing sandbox (RDP on 127.0.0.1:3389)
+```
+
+Put per-developer overrides (such as custom CPU/memory limits or secrets) in a git-ignored
+`osbx-compose.override.yml` in the repository root.
+
+## Using Docker `sbx` (`sbxenv.yaml`)
 
 ## Layout (the folder that contains this repo, `osbx/`, is called ROOT)
 
