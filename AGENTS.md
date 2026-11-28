@@ -1,8 +1,8 @@
 # osbx Repository Guardrails
 
 ## Git, PRs, and Releases
-- **Never push directly to `main`** and never pass `--admin` to bypass branch protection. Always commit on a feature branch, open a PR via `gh pr create --base main`, wait for all CI checks (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2022`, `macos-15`) to pass, and wait for the user to merge on GitHub before tagging a release.
-- **Integration tests before release:** Before opening a release PR or tagging a release for new behavior, add and run real integration tests (`crates/*/tests/*.rs`) covering the feature — including live VM/KVM E2E tests when local templates and `/dev/kvm` are present — not only unit tests or ad-hoc shell commands.
+- **Never push directly to `main`** and never pass `--admin` to bypass branch protection. Always commit on a feature branch, open a PR via `gh pr create --base main`, wait for all CI checks (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2022`, `macos-15`) to pass, and wait for the user to merge on GitHub before creating a release.
+- **Integration tests before release:** Before creating a GitHub Release for new behavior, add and run real integration tests (`crates/*/tests/*.rs`) covering the feature — including live VM/KVM E2E tests when local templates and `/dev/kvm` are present — not only unit tests or ad-hoc shell commands.
 - **Leave untracked local files untouched** (e.g., user `osbx-compose.override.yml` in the repo root) when staging commits.
 
 ## Code Quality & Cross-Target Verification

@@ -1,56 +1,54 @@
 ---
 name: osbx-release
 description: >-
-  Use this skill when the user asks to release a new version of osbx, bump the
-  workspace version, open a release PR, or publish a GitHub Release with Flatpak
-  and Debian packages.
+  Use this skill when the user asks to release a new version of osbx or publish
+  a GitHub Release with Flatpak and Debian packages.
 ---
 
 # Releasing `osbx`
 
-Follow this procedure when releasing a new version of `osbx`.
+Follow this procedure when releasing a new version of `osbx`. No separate
+version-bump PR is required: the release workflow derives the version from the
+GitHub Release tag (`vX.Y.Z` -> `X.Y.Z`) and stamps it into `osbx --version`,
+the `.deb` package, and the Flatpak bundle at build time.
 
 ## Steps
 
-1. **Verify integration tests and cross-target gates first**
-   - Build the Windows guest agent if Windows agent code changed:
-     `cargo build --release -p osbx-agent --target x86_64-pc-windows-gnu`
-   - Run formatting, Linux + Windows clippy, workspace tests, and relevant integration tests:
+1. **Ensure all changes are merged on `main` and verified**
+   - Make sure any pending feature/fix PR has passed CI (`ubuntu-24.04`,
+     `ubuntu-24.04-arm`, `windows-2022`, `macos-15`) and been merged on GitHub.
+   - Before cutting a release for new behavior, run the local verification gates:
      ```bash
      cargo fmt --all -- --check
      cargo clippy --workspace --all-targets -- -D warnings
      cargo clippy -p osbx-vmm -p osbx-sandbox -p osbx-agent -p osbx-cli --target x86_64-pc-windows-gnu --all-targets -- -D warnings
      cargo test --workspace --no-fail-fast
-     cargo test -p osbx-sandbox --test file_sync -- --nocapture
-     cargo test -p osbx-cli --test windows_backends -- --nocapture
      ```
 
-2. **Bump version**
-   - Update `[workspace.package].version` in `Cargo.toml` (single source of truth for workspace crates).
-   - Refresh `Cargo.lock` with `cargo check --workspace`.
-
-3. **Commit on a feature branch & open a PR**
-   - Stage only tracked/intended project files (exclude untracked local files such as `osbx-compose.yml`).
-   - Push the feature branch and open a PR targeting `main`:
-     `gh pr create --base main --head <branch> ...`
-   - Watch all 4 CI matrix jobs until green (`ci.yml` runs on every push/PR to `main`):
-     `gh pr checks <PR_NUMBER> --watch --interval 10`
-
-4. **Wait for user merge (respect branch protection)**
-   - Never push directly to `main` and never pass `--admin` to `gh pr merge`.
-   - Ask the user to review and merge the PR on GitHub.
-
-5. **Tag `vX.Y.Z` on merged `origin/main` and verify the release workflow**
-   - Fetch `origin/main`, create an annotated tag on `origin/main`, and push the tag:
+2. **Create and publish the GitHub Release**
+   - Either use GitHub's **Releases -> Draft a new release** UI (choose a new
+     tag `vX.Y.Z` targeting `main` and publish), or run:
      ```bash
-     git fetch origin main
-     git tag -a vX.Y.Z origin/main -m "Release vX.Y.Z: <summary>"
-     git push origin vX.Y.Z
+     gh release create vX.Y.Z --target main --generate-notes
      ```
-   - **Do not** rely on `gh release create` with a token lacking release-write scope: pushing a `v*` tag triggers `.github/workflows/flatpak.yml`, which builds `osbx-X.Y.Z-x86_64.flatpak`, `osbx.flatpakrepo`, and `osbx_X.Y.Z_amd64.deb`, creates/attaches them to the GitHub Release using `GITHUB_TOKEN`, and deploys the GitHub Pages Flatpak repo.
-   - Watch the workflow and verify attached assets:
-     ```bash
-     RUN_ID=$(gh run list --workflow flatpak.yml --limit 1 --json databaseId,headBranch -q '.[] | select(.headBranch=="vX.Y.Z") | .databaseId' | head -n 1)
-     gh run watch "$RUN_ID" --exit-status
-     gh release view vX.Y.Z --json url,assets -q '{url: .url, assets: [.assets[].name]}'
-     ```
+     (Pass `--prerelease` for prereleases: assets are still attached to the
+     GitHub Release while GitHub Pages deployment of the `stable` Flatpak repo
+     is skipped.)
+   - Publishing the release triggers `.github/workflows/release.yml`, which:
+     1. Compiles `osbx` (with `OSBX_VERSION=X.Y.Z`) and guest assets once in the
+        `build` job.
+     2. Runs `deb` and `flatpak` packaging jobs independently in parallel, each
+        attaching its own assets (`osbx_X.Y.Z_amd64.deb`, and
+        `osbx-X.Y.Z-x86_64.flatpak` + `osbx.flatpakrepo`) to the GitHub Release.
+     3. Deploys the Flatpak OSTree repository to GitHub Pages (`deploy-pages`,
+        for non-prereleases).
+
+3. **Watch the release workflow and verify attached assets**
+   ```bash
+   RUN_ID=$(gh run list --workflow release.yml --limit 5 --json databaseId,headBranch,event -q '.[] | select(.headBranch=="vX.Y.Z") | .databaseId' | head -n 1)
+   gh run watch "$RUN_ID" --exit-status
+   gh release view vX.Y.Z --json url,assets -q '{url: .url, assets: [.assets[].name]}'
+   ```
+   - If either `deb` or `flatpak` fails independently, re-run only the failed
+     job (`gh run rerun "$RUN_ID" --failed`) or dispatch `release.yml` with
+     `-f tag=vX.Y.Z`.

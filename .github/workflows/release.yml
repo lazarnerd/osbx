@@ -1,0 +1,245 @@
+name: release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach assets to (e.g. v0.0.10; leave empty for a dry-run build of the current ref)"
+        required: false
+        type: string
+      deploy_pages:
+        description: "Deploy the Flatpak repository to GitHub Pages"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build binaries and guest assets
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      deploy_pages: ${{ steps.meta.outputs.deploy_pages }}
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+      - name: Resolve release version
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DEPLOY_PAGES: ${{ inputs.deploy_pages }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+            IS_RELEASE="true"
+            IS_PRERELEASE="$RELEASE_PRERELEASE"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              IS_RELEASE="true"
+              IS_PRERELEASE=$(gh release view "$TAG" --json isPrerelease -q '.isPrerelease')
+            else
+              IS_RELEASE="false"
+              IS_PRERELEASE="false"
+            fi
+          else
+            TAG=""
+            IS_RELEASE="false"
+            IS_PRERELEASE="false"
+          fi
+
+          if [ -n "$TAG" ]; then
+            VERSION="${TAG#v}"
+          else
+            VERSION=$(awk -F'"' '/^version *=/{print $2; exit}' Cargo.toml)
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+~:-]*$ ]]; then
+            echo "::error::Invalid release version '$VERSION' derived from tag '$TAG'. Use a tag like v0.0.10."
+            exit 1
+          fi
+
+          DEPLOY_PAGES="false"
+          if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" != "true" ]; then
+            DEPLOY_PAGES="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DEPLOY_PAGES" = "true" ]; then
+            DEPLOY_PAGES="true"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "is_release=$IS_RELEASE"
+            echo "deploy_pages=$DEPLOY_PAGES"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release metadata: tag='${TAG:-<none>}' version='$VERSION' is_release=$IS_RELEASE deploy_pages=$DEPLOY_PAGES"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install guest asset build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cpio zstd kmod e2fsprogs
+
+      - name: Build guest assets
+        run: ./guest/build-assets.sh --with-osbx
+
+      - name: Build osbx CLI (release)
+        env:
+          OSBX_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cargo build --release -p osbx-cli
+          BUILT_VERSION=$(./target/release/osbx --version)
+          echo "Built binary reports: $BUILT_VERSION"
+          if [ "$BUILT_VERSION" != "osbx $OSBX_VERSION" ]; then
+            echo "::error::Expected 'osbx $OSBX_VERSION', got '$BUILT_VERSION'"
+            exit 1
+          fi
+          sccache --show-stats || true
+
+      - name: Bundle build outputs for packaging jobs
+        run: |
+          tar -cf osbx-build.tar \
+            target/release/osbx \
+            guest/assets/vmlinuz \
+            guest/assets/initramfs.cpio.gz \
+            guest/assets/osbx-agent \
+            guest/assets/osbx-probe \
+            guest/assets/kernel-version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-build-linux-x86_64
+          path: osbx-build.tar
+          compression-level: 0
+          retention-days: 1
+
+  deb:
+    name: Package Debian (.deb)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.tag || '' }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: osbx-build-linux-x86_64
+
+      - name: Build Debian package (.deb)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tar -xf osbx-build.tar
+          ./scripts/build-deb.sh --skip-build --version "$VERSION" --output dist/deb
+          dpkg-deb -I dist/deb/osbx_*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-deb-amd64
+          path: dist/deb/osbx_*.deb
+
+      - name: Attach Debian package to GitHub Release
+        if: needs.build.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release upload "$TAG" dist/deb/osbx_*.deb --clobber
+
+  flatpak:
+    name: Package Flatpak
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.tag || '' }}
+
+      - name: Install Flatpak packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flatpak appstream
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive --no-related flathub org.freedesktop.Platform//25.08
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: osbx-build-linux-x86_64
+
+      - name: Build self-hosted Flatpak repo and bundle
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/flatpak-repo
+        run: |
+          tar -xf osbx-build.tar
+          ./scripts/build-flatpak.sh --skip-build --version "$VERSION" --output dist/flatpak --repo-url "$PAGES_URL"
+          mkdir -p site/flatpak-repo
+          cp -a dist/flatpak/repo/. site/flatpak-repo/
+          cp -f dist/flatpak/osbx.flatpakrepo site/flatpak-repo/osbx.flatpakrepo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-flatpak-x86_64
+          path: |
+            dist/flatpak/osbx-*.flatpak
+            dist/flatpak/osbx.flatpakrepo
+
+      - uses: actions/upload-pages-artifact@v3
+        if: needs.build.outputs.deploy_pages == 'true'
+        with:
+          path: site
+
+      - name: Attach Flatpak assets to GitHub Release
+        if: needs.build.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release upload "$TAG" dist/flatpak/osbx-*.flatpak dist/flatpak/osbx.flatpakrepo --clobber
+
+  deploy-pages:
+    name: Deploy Flatpak repository (GitHub Pages)
+    needs: [build, flatpak]
+    if: needs.build.outputs.deploy_pages == 'true'
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
