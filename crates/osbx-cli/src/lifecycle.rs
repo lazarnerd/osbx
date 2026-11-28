@@ -240,6 +240,10 @@ pub struct CreateOpts {
     pub vtpm: bool,
     /// Windows file-sharing backend for the primary workspace (`auto` by default).
     pub share_backend: osbx_spec::ShareBackend,
+    /// Optional explicit allowlist of granted credentials/subscriptions (`service[:account]`).
+    pub allowed_secrets: Option<Vec<String>>,
+    /// Deterministic fingerprint of the compiled `SandboxSpec` (for plan change detection).
+    pub spec_hash: Option<String>,
 }
 
 fn default_name(agent: &str, ws: Option<&Path>) -> String {
@@ -495,6 +499,8 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
         extra_shares: o.extra_shares.clone(),
         firewall: o.firewall.clone(),
         vtpm: o.vtpm || template_vtpm,
+        allowed_secrets: o.allowed_secrets.clone(),
+        spec_hash: o.spec_hash.clone(),
         launch,
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -898,7 +904,8 @@ pub fn secret_set(
     reference: Option<String>,
 ) -> io::Result<()> {
     use osbx_secrets::{Refresh, Scope, SecretStore, Source, Stored};
-    if osbx_secrets::find_service(service).is_none() {
+    let base_service = service.split_once(':').map_or(service, |(s, _)| s);
+    if osbx_secrets::find_service(base_service).is_none() {
         eprintln!(
             "note: {service:?} is not a built-in service; it is stored but only kits can use it"
         );
@@ -1230,6 +1237,8 @@ fn spec_to_create_opts(
         firewall,
         vtpm: false,
         share_backend: ws_backend,
+        allowed_secrets: (!spec.secrets.is_empty()).then(|| spec.secrets.keys().cloned().collect()),
+        spec_hash: Some(crate::compose::spec_hash(spec)),
     };
 
     let name = opts
@@ -1258,14 +1267,16 @@ fn ensure_started_spec(
         })?;
         run_host_hooks(&spec.hooks.post_create, base_dir)?;
     } else {
-        // resource and firewall changes apply to the existing sandbox at its next start
+        // resource, firewall, credential allowlist, and spec_hash changes apply to the existing sandbox
         let mut rec = Record::load(&name)?;
         let before = (
             rec.mem_mib,
             rec.cpus,
             rec.root_size_mib,
             rec.firewall.clone(),
+            rec.allowed_secrets.clone(),
         );
+        let hash_changed = rec.spec_hash != opts.spec_hash;
         if spec.resources.memory_mib.is_some() {
             rec.mem_mib = opts.mem_mib;
         }
@@ -1278,17 +1289,20 @@ fn ensure_started_spec(
         if opts.firewall.is_some() {
             rec.firewall = opts.firewall.clone();
         }
-        if (
+        rec.allowed_secrets = opts.allowed_secrets.clone();
+        rec.spec_hash = opts.spec_hash.clone();
+        let runtime_changed = (
             rec.mem_mib,
             rec.cpus,
             rec.root_size_mib,
             rec.firewall.clone(),
-        ) != before
-        {
+            rec.allowed_secrets.clone(),
+        ) != before;
+        if runtime_changed || hash_changed {
             rec.save()?;
-            if supervisor::is_running(&name) {
+            if runtime_changed && supervisor::is_running(&name) {
                 eprintln!(
-                    "note: resources/firewall changed (memory {} MiB, {} vCPUs, disk {}); they apply after `osbx stop {name}`",
+                    "note: resources/firewall/credentials changed (memory {} MiB, {} vCPUs, disk {}); they apply after `osbx stop {name}`",
                     rec.mem_mib,
                     rec.cpus,
                     rec.root_size_mib
@@ -1340,9 +1354,87 @@ fn attach_spec(
     client::exec(name, req, Attach { stdin: true, tty })
 }
 
-/// `osbx env run [FILE]`: compile `sbxenv.yaml` into [`osbx_spec::ProjectSpec`], create/start
-/// its sandbox, and attach unless `detach` is set.
-pub fn env_run(file: &Path, env_args: &[String], detach: bool) -> io::Result<i32> {
+/// Determine whether each selected sandbox is new, changed, or unchanged compared to its
+/// stored `sandbox.json`, and require plan approval whenever any sandbox is new or changed.
+fn approve_plan_if_needed(
+    project: &osbx_spec::ProjectSpec,
+    profiles: &[String],
+    selected: &[(&str, &osbx_spec::SandboxSpec)],
+    is_compose: bool,
+    auto_approve: bool,
+) -> io::Result<()> {
+    use crate::compose::PlanChange;
+    use std::io::Write;
+
+    let mut changes = BTreeMap::new();
+    let mut needs_approval = false;
+    for (key, spec) in selected {
+        let rname = if is_compose {
+            crate::compose::runtime_name(project.name.as_deref(), key, spec)
+        } else {
+            spec.name.clone().unwrap_or_else(|| (*key).to_owned())
+        };
+        let new_hash = crate::compose::spec_hash(spec);
+        let state = if !sandbox_dir(&rname).join("sandbox.json").exists() {
+            needs_approval = true;
+            PlanChange::New
+        } else {
+            match Record::load(&rname) {
+                Ok(rec) if rec.spec_hash.as_deref() == Some(new_hash.as_str()) => {
+                    PlanChange::Unchanged
+                }
+                _ => {
+                    needs_approval = true;
+                    PlanChange::Changed
+                }
+            }
+        };
+        changes.insert((*key).to_owned(), state);
+    }
+
+    if !needs_approval {
+        return Ok(());
+    }
+
+    let plan = crate::compose::format_plan_with_changes(project, profiles, &changes);
+    eprintln!("{plan}");
+    if auto_approve {
+        eprintln!("plan approved (--yes)");
+        return Ok(());
+    }
+    if !client::is_tty(0) {
+        let hint = if is_compose {
+            "osbx compose plan"
+        } else {
+            "osbx env check"
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "plan approval required for new or changed sandbox(es); review with `{hint}` and re-run with --yes"
+            ),
+        ));
+    }
+    eprint!("Approve plan and continue? [y/N]: ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let ans = answer.trim();
+    if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(io::Error::other("aborted: plan was not approved"))
+    }
+}
+
+/// `osbx env run [FILE]`: compile `sbxenv.yaml` into [`osbx_spec::ProjectSpec`], require plan
+/// approval if the sandbox is new or changed, create/start its sandbox, and attach unless `detach`.
+pub fn env_run(
+    file: &Path,
+    env_args: &[String],
+    detach: bool,
+    auto_approve: bool,
+) -> io::Result<i32> {
     let text = std::fs::read_to_string(file)?;
     let dir = crate::state::plain_path(&std::fs::canonicalize(
         file.parent()
@@ -1361,6 +1453,7 @@ pub fn env_run(file: &Path, env_args: &[String], detach: bool) -> io::Result<i32
         .iter()
         .next()
         .ok_or_else(|| io::Error::other("sbxenv.yaml produced no sandbox"))?;
+    approve_plan_if_needed(&project, &[], &[(key.as_str(), spec)], false, auto_approve)?;
     let name = ensure_started_spec(&project, key, spec, &dir, spec.name.clone())?;
     if detach {
         return Ok(0);
@@ -1369,18 +1462,22 @@ pub fn env_run(file: &Path, env_args: &[String], detach: bool) -> io::Result<i32
 }
 
 /// `osbx compose up`: create & start selected sandboxes from `osbx-compose.yml`.
+/// Requires plan approval when any selected sandbox is new or changed unless `auto_approve` (`-y`).
 /// Attaches automatically if a single sandbox is selected and `detach` is `false`.
+#[allow(clippy::too_many_arguments)]
 pub fn compose_up(
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
     no_user_base: bool,
     detach: bool,
+    auto_approve: bool,
     requested: &[String],
 ) -> io::Result<i32> {
     let loaded = crate::compose::load(files, cli_args, no_user_base).map_err(io::Error::other)?;
     let selected = crate::compose::select_sandboxes(&loaded.project, profiles, requested)
         .map_err(io::Error::other)?;
+    approve_plan_if_needed(&loaded.project, profiles, &selected, true, auto_approve)?;
     let mut started = Vec::with_capacity(selected.len());
     for (key, spec) in &selected {
         let rname = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
@@ -1398,11 +1495,14 @@ pub fn compose_up(
 }
 
 /// `osbx compose run [SANDBOX] [-- CMD...]`: create/start one sandbox and attach (or run `CMD`).
+/// Requires plan approval when the sandbox is new or changed unless `auto_approve` (`-y`).
+#[allow(clippy::too_many_arguments)]
 pub fn compose_run(
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
     no_user_base: bool,
+    auto_approve: bool,
     sandbox: Option<&str>,
     command: &[String],
 ) -> io::Result<i32> {
@@ -1417,6 +1517,7 @@ pub fn compose_run(
             keys.join(", ")
         )));
     }
+    approve_plan_if_needed(&loaded.project, profiles, &selected, true, auto_approve)?;
     let (key, spec) = selected[0];
     let rname = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
     let name = ensure_started_spec(&loaded.project, key, spec, &loaded.dir, Some(rname))?;
@@ -1541,6 +1642,8 @@ mod tests {
             extra_shares: vec![],
             firewall: None,
             vtpm: false,
+            allowed_secrets: None,
+            spec_hash: None,
         };
         let r = agent_request(&rec, &[]);
         assert_eq!(

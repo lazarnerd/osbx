@@ -356,6 +356,9 @@ enum EnvCmd {
         /// Start without attaching
         #[arg(long, short = 'd')]
         detach: bool,
+        /// Auto-approve the plan when creating or updating a sandbox (required non-interactively)
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Parse and validate an sbxenv.yaml (layered over ~/.sbxenv.yaml unless --no-user-base)
     Check {
@@ -410,11 +413,17 @@ enum ComposeCmd {
         /// Start without attaching
         #[arg(long, short = 'd')]
         detach: bool,
+        /// Auto-approve the plan when creating or updating sandboxes (required non-interactively)
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Specific sandbox key(s) to start (default: all active)
         sandboxes: Vec<String>,
     },
     /// Create/start one sandbox and attach (or run an alternate command)
     Run {
+        /// Auto-approve the plan when creating or updating the sandbox (required non-interactively)
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Sandbox key (optional if only one active sandbox exists)
         sandbox: Option<String>,
         /// Command to run instead of the sandbox's default
@@ -631,6 +640,8 @@ fn create_opts(a: CreateArgs, agent: String) -> lifecycle::CreateOpts {
             .share_backend
             .parse()
             .unwrap_or(osbx_spec::ShareBackend::Auto),
+        allowed_secrets: None,
+        spec_hash: None,
     }
 }
 
@@ -766,8 +777,9 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
                     file,
                     env_args,
                     detach,
+                    yes,
                 },
-        } => code(l::env_run(&file, &env_args, detach)),
+        } => code(l::env_run(&file, &env_args, detach, yes)),
         Cmd::Windows {
             command:
                 WindowsCmd::BuildBase {
@@ -819,23 +831,35 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
         }
         Cmd::Compose {
             opts,
-            command: ComposeCmd::Up { detach, sandboxes },
+            command:
+                ComposeCmd::Up {
+                    detach,
+                    yes,
+                    sandboxes,
+                },
         } => code(l::compose_up(
             &opts.files,
             &opts.profiles,
             &opts.args,
             opts.no_user_base,
             detach,
+            yes,
             &sandboxes,
         )),
         Cmd::Compose {
             opts,
-            command: ComposeCmd::Run { sandbox, command },
+            command:
+                ComposeCmd::Run {
+                    yes,
+                    sandbox,
+                    command,
+                },
         } => code(l::compose_run(
             &opts.files,
             &opts.profiles,
             &opts.args,
             opts.no_user_base,
+            yes,
             sandbox.as_deref(),
             &command,
         )),

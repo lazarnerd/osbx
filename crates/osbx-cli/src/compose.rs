@@ -144,8 +144,110 @@ pub fn runtime_name(
     }
 }
 
+/// Whether a declared sandbox in a plan is new, modified, or unchanged compared to its stored
+/// `sandbox.json` fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanChange {
+    /// Sandbox does not exist on disk yet.
+    New,
+    /// Sandbox exists, but its compiled specification changed since last approval.
+    Changed,
+    /// Sandbox exists and matches the compiled specification.
+    Unchanged,
+}
+
+/// Compute a deterministic 128-bit fingerprint of a compiled [`osbx_spec::SandboxSpec`].
+/// Used to detect spec changes between `compose up` / `env run` invocations.
+pub fn spec_hash(spec: &osbx_spec::SandboxSpec) -> String {
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in &bytes {
+        h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        h2 = (h2.wrapping_mul(0x0000_0100_0000_01b3)) ^ u64::from(b).wrapping_mul(0x9e37_79b9);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn secret_status(
+    store: Option<&osbx_secrets::FileStore>,
+    sandbox_name: &str,
+    key: &str,
+    sec: &osbx_spec::SecretSpec,
+) -> String {
+    if let Some(val) = &sec.value {
+        return match &val.source {
+            osbx_spec::SecretSource::Value(_) => "inline literal (WARNING)".into(),
+            osbx_spec::SecretSource::Ref(r) => format!("from ref {r}"),
+            osbx_spec::SecretSource::Command(_) => "from host command".into(),
+        };
+    }
+    use osbx_secrets::{Scope, SecretStore};
+    let Some(st) = store else {
+        return "host store unreadable".into();
+    };
+    let has_sb = st
+        .get(&Scope::Sandbox(sandbox_name.to_owned()), key)
+        .ok()
+        .flatten()
+        .is_some();
+    let has_global = st.get(&Scope::Global, key).ok().flatten().is_some();
+    let oauth_key = format!("oauth/{key}");
+    let has_oauth = st.get(&Scope::Global, &oauth_key).ok().flatten().is_some();
+    match (has_sb, has_global, has_oauth) {
+        (true, _, true) => "stored on host (sandbox api-key + oauth)".into(),
+        (true, _, false) => "stored on host (sandbox api-key)".into(),
+        (false, true, true) => "stored on host (global api-key + oauth)".into(),
+        (false, true, false) => "stored on host (global api-key)".into(),
+        (false, false, true) => "stored on host (oauth)".into(),
+        (false, false, false) => "not stored yet (sign in in sandbox or `osbx secret set`)".into(),
+    }
+}
+
+fn secret_domains(key: &str, sec: &osbx_spec::SecretSpec) -> Vec<String> {
+    let mut domains = Vec::new();
+    if let Some(inj) = &sec.inject {
+        for r in &inj.rules {
+            if !domains.contains(&r.domain) {
+                domains.push(r.domain.clone());
+            }
+        }
+    }
+    for d in sec
+        .bindings
+        .api_key_domains
+        .iter()
+        .chain(sec.bindings.oauth_domains.iter())
+    {
+        if !domains.contains(d) {
+            domains.push(d.clone());
+        }
+    }
+    if domains.is_empty() {
+        let base_service = key.split_once(':').map_or(key, |(s, _)| s);
+        if let Some(svc) = osbx_secrets::find_service(base_service) {
+            for r in svc.inject_rules() {
+                if !domains.contains(&r.domain) {
+                    domains.push(r.domain);
+                }
+            }
+        }
+    }
+    domains
+}
+
 /// Render a human-readable plan/check summary for a compiled [`osbx_spec::ProjectSpec`].
 pub fn format_plan(project: &osbx_spec::ProjectSpec, profiles: &[String]) -> String {
+    format_plan_with_changes(project, profiles, &BTreeMap::new())
+}
+
+/// Render a plan summary annotated with per-sandbox [`PlanChange`] badges (`[NEW]`, `[CHANGED]`,
+/// `[unchanged]`) and detailed credential/subscription visibility.
+pub fn format_plan_with_changes(
+    project: &osbx_spec::ProjectSpec,
+    profiles: &[String],
+    changes: &BTreeMap<String, PlanChange>,
+) -> String {
     let mut out = String::new();
     if let Some(name) = &project.name {
         out += &format!("project: {name}\n");
@@ -159,14 +261,17 @@ pub fn format_plan(project: &osbx_spec::ProjectSpec, profiles: &[String]) -> Str
         .into_iter()
         .map(|(k, _)| k)
         .collect();
+    let store = osbx_secrets::FileStore::open(crate::state::home().join("secrets")).ok();
 
     for (key, sb) in &project.sandboxes {
-        let status = if active.contains(key.as_str()) {
-            "active"
-        } else {
-            "inactive (profile)"
-        };
         let rname = runtime_name(project.name.as_deref(), key, sb);
+        let status = match changes.get(key) {
+            Some(PlanChange::New) => "NEW",
+            Some(PlanChange::Changed) => "CHANGED",
+            Some(PlanChange::Unchanged) => "unchanged",
+            None if active.contains(key.as_str()) => "active",
+            None => "inactive (profile)",
+        };
         out += &format!(
             "\nsandbox {key} -> {rname} [{status}]\n  agent: {}\n",
             sb.agent
@@ -233,11 +338,25 @@ pub fn format_plan(project: &osbx_spec::ProjectSpec, profiles: &[String]) -> Str
                 sb.firewall.rules.len()
             );
         }
-        for (sname, sec) in &sb.secrets {
-            if sec.is_literal() {
-                out += &format!(
-                    "  WARNING: secret {sname:?} embeds a literal value; use ref: or command:\n"
-                );
+        if sb.secrets.is_empty() {
+            out += "  credentials: (none explicitly restricted; host global/kit secrets apply)\n";
+        } else {
+            out += "  credentials (strict allowlist):\n";
+            for (sname, sec) in &sb.secrets {
+                let doms = secret_domains(sname, sec);
+                let dom_str = if doms.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -> {}", doms.join(", "))
+                };
+                let opt = if sec.required { "" } else { " (optional)" };
+                let st = secret_status(store.as_ref(), &rname, sname, sec);
+                out += &format!("    - {sname}{dom_str}{opt} [{st}]\n");
+                if sec.is_literal() {
+                    out += &format!(
+                        "      WARNING: secret {sname:?} embeds a literal value; use ref: or command:\n"
+                    );
+                }
             }
         }
         if sb.hooks.has_host_hooks() {

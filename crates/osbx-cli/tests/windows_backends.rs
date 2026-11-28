@@ -361,6 +361,7 @@ sandboxes:
             compose_file.to_str().unwrap(),
             "up",
             "-d",
+            "-y",
         ]);
         env.ok(&[
             "cp",

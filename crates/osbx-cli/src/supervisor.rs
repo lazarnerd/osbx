@@ -24,7 +24,8 @@ use std::time::Duration;
 pub const CLONE_SOURCE: &str = "/run/sandbox/source";
 
 /// Credentials from the osbx secret store, presented per kit-declared rules first, then per
-/// built-in service rules.
+/// built-in service rules. Supports optional per-account routing (`service:account`) and
+/// per-sandbox credential allowlists (`allowed_secrets`).
 struct StoreCredentials {
     resolver: Resolver<FileStore>,
     store: FileStore,
@@ -32,18 +33,52 @@ struct StoreCredentials {
     kit: Vec<crate::kits::KitCredential>,
     /// When `credentials.yaml` exists, only bound `(service, mechanism, host)` tuples are injected.
     bindings: Option<osbx_secrets::Bindings>,
+    /// When `Some`, only listed `service` / `service:account` grants may be injected or saved.
+    allowed_secrets: Option<Vec<String>>,
 }
 
-/// Where a service's OAuth tokens live: a global entry, so a login made in one sandbox serves
-/// every sandbox and survives re-creation. `osbx secret rm oauth/<service>` logs out.
-fn oauth_key(service: &str) -> String {
-    format!("oauth/{service}")
+/// Where a service's OAuth tokens live on the host (`oauth/<service>` or `oauth/<service>:<account>`).
+/// `osbx secret rm oauth/<service>[:<account>]` logs out.
+fn oauth_key(service: &str, account: Option<&str>) -> String {
+    match account.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(acc) => format!("oauth/{service}:{acc}"),
+        None => format!("oauth/{service}"),
+    }
+}
+
+fn secret_key(service: &str, account: Option<&str>) -> String {
+    match account.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(acc) => format!("{service}:{acc}"),
+        None => service.to_owned(),
+    }
+}
+
+impl StoreCredentials {
+    fn is_granted(&self, service: &str, account: Option<&str>) -> bool {
+        let Some(allowed) = &self.allowed_secrets else {
+            return true;
+        };
+        match account.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(acc) => {
+                let exact = format!("{service}:{acc}");
+                let wild = format!("{service}:*");
+                allowed.iter().any(|g| g == &exact || g == &wild)
+            }
+            None => allowed.iter().any(|g| g == service),
+        }
+    }
 }
 
 /// Read stored OAuth tokens.
-fn load_oauth(store: &FileStore, service: &str) -> Option<osbx_proxy::OAuthTokens> {
+fn load_oauth(
+    store: &FileStore,
+    service: &str,
+    account: Option<&str>,
+) -> Option<osbx_proxy::OAuthTokens> {
     use osbx_secrets::{Scope, SecretStore, Source};
-    let entry = store.get(&Scope::Global, &oauth_key(service)).ok()??;
+    let entry = store
+        .get(&Scope::Global, &oauth_key(service, account))
+        .ok()??;
     let Source::Value(json) = entry.source else {
         return None;
     };
@@ -65,12 +100,23 @@ fn load_oauth(store: &FileStore, service: &str) -> Option<osbx_proxy::OAuthToken
 
 impl Credentials for StoreCredentials {
     fn oauth_for_host(&self, host: &str) -> Option<osbx_proxy::OAuthSpec> {
+        self.oauth_for_host_account(host, None)
+    }
+
+    fn oauth_for_host_account(
+        &self,
+        host: &str,
+        account: Option<&str>,
+    ) -> Option<osbx_proxy::OAuthSpec> {
         let covers = |d: &str| {
             d.parse::<osbx_policy::Destination>()
                 .is_ok_and(|d| d.matches(host, None, 443))
         };
         self.kit.iter().find_map(|kc| {
             let o = kc.oauth.as_ref()?;
+            if !self.is_granted(&kc.service, account) {
+                return None;
+            }
             if let Some(b) = &self.bindings
                 && !b.allows(&kc.service, osbx_secrets::Mechanism::Oauth, host)
             {
@@ -90,37 +136,77 @@ impl Credentials for StoreCredentials {
     }
 
     fn oauth_tokens(&self, service: &str) -> Option<osbx_proxy::OAuthTokens> {
-        load_oauth(&self.store, service)
+        self.oauth_tokens_account(service, None)
+    }
+
+    fn oauth_tokens_account(
+        &self,
+        service: &str,
+        account: Option<&str>,
+    ) -> Option<osbx_proxy::OAuthTokens> {
+        if !self.is_granted(service, account) {
+            return None;
+        }
+        load_oauth(&self.store, service, account)
     }
 
     fn oauth_save(&self, service: &str, t: &osbx_proxy::OAuthTokens) {
+        self.oauth_save_account(service, None, t);
+    }
+
+    fn oauth_save_account(
+        &self,
+        service: &str,
+        account: Option<&str>,
+        t: &osbx_proxy::OAuthTokens,
+    ) {
         use osbx_secrets::{Refresh, Scope, SecretStore, Source, Stored};
+        if !self.is_granted(service, account) {
+            eprintln!(
+                "oauth: refusing to store login for {} (not granted to sandbox {})",
+                secret_key(service, account),
+                self.sandbox
+            );
+            return;
+        }
         let json = json!({"access_token": t.access_token, "refresh_token": t.refresh_token, "expires_at_ms": t.expires_at_ms, "scopes": t.scopes});
         let entry = Stored {
             source: Source::Value(json.to_string()),
             refresh: Refresh::Default,
         };
-        match self.store.set(&Scope::Global, &oauth_key(service), entry) {
-            Ok(()) => eprintln!("oauth: login for {service} stored on the host"),
-            Err(e) => eprintln!("oauth: could not store the {service} login: {e}"),
+        let key = oauth_key(service, account);
+        match self.store.set(&Scope::Global, &key, entry) {
+            Ok(()) => eprintln!("oauth: login for {key} stored on the host"),
+            Err(e) => eprintln!("oauth: could not store the {key} login: {e}"),
         }
     }
 
     fn for_host(&self, host: &str) -> Option<(Vec<InjectRule>, String)> {
+        self.for_host_account(host, None)
+    }
+
+    fn for_host_account(
+        &self,
+        host: &str,
+        account: Option<&str>,
+    ) -> Option<(Vec<InjectRule>, String)> {
         let covers = |d: &str| {
             d.parse::<osbx_policy::Destination>()
                 .is_ok_and(|d| d.matches(host, None, 443))
         };
         let allowed = |service: &str| -> bool {
-            self.bindings
-                .as_ref()
-                .is_none_or(|b| b.allows(service, osbx_secrets::Mechanism::ApiKey, host))
+            self.is_granted(service, account)
+                && self
+                    .bindings
+                    .as_ref()
+                    .is_none_or(|b| b.allows(service, osbx_secrets::Mechanism::ApiKey, host))
         };
         for kc in &self.kit {
             if !kc.inject.iter().any(|(d, _, _)| covers(d)) || !allowed(&kc.service) {
                 continue;
             }
-            if let Ok(Some(secret)) = self.resolver.resolve(&self.sandbox, &kc.service) {
+            let key = secret_key(&kc.service, account);
+            if let Ok(Some(secret)) = self.resolver.resolve(&self.sandbox, &key) {
                 let rules = kc
                     .inject
                     .iter()
@@ -147,10 +233,11 @@ impl Credentials for StoreCredentials {
             if !matches {
                 continue;
             }
-            match self.resolver.resolve(&self.sandbox, svc.name) {
+            let key = secret_key(svc.name, account);
+            match self.resolver.resolve(&self.sandbox, &key) {
                 Ok(Some(secret)) => return Some((rules, secret)),
                 Ok(None) => {}
-                Err(e) => eprintln!("credential {} unavailable: {e}", svc.name),
+                Err(e) => eprintln!("credential {key} unavailable: {e}"),
             }
         }
         None
@@ -286,6 +373,7 @@ pub fn supervise(name: &str) -> io::Result<()> {
         sandbox: name.to_owned(),
         kit: kit_creds.clone(),
         bindings,
+        allowed_secrets: rec.allowed_secrets.clone(),
     });
 
     let mut shares = Vec::new();
@@ -974,7 +1062,7 @@ fn write_oauth_files(sb: &Sandbox, rec: &Record, creds: &[crate::kits::KitCreden
         let (Some(path), Some(structure)) = (&o.file_path, &o.file_structure) else {
             continue;
         };
-        let Some(t) = load_oauth(&store, &kc.service) else {
+        let Some(t) = load_oauth(&store, &kc.service, None) else {
             continue;
         };
         let Some(doc) =
