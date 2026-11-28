@@ -588,6 +588,8 @@ pub struct KitOAuth {
     pub refresh_sentinel: String,
     /// File the agent reads its login from (may start with `~/`).
     pub file_path: Option<String>,
+    /// Per-account credential file path template containing `{{.Account}}` (may start with `~/`).
+    pub account_file_path: Option<String>,
     /// Its structure, with `{{.AccessToken}}`-style placeholders.
     pub file_structure: Option<ConfigValue>,
 }
@@ -670,6 +672,9 @@ pub fn credentials(kits: &[KitRecord]) -> Vec<KitCredential> {
                     refresh_sentinel: s(o.get("sentinels").and_then(|x| x.get("refreshToken")))
                         .unwrap_or_else(|| "proxy-managed-refresh".into()),
                     file_path: s(o.get("credentialFile").and_then(|f| f.get("path"))),
+                    account_file_path: s(o
+                        .get("credentialFile")
+                        .and_then(|f| f.get("accountPath"))),
                     file_structure: o
                         .get("credentialFile")
                         .and_then(|f| f.get("structure"))
@@ -1180,6 +1185,58 @@ pub fn render_credential_file(
     conv(structure, o, expires_at_ms, scopes)
 }
 
+/// Resolve every `(account, target_path)` pair for a kit OAuth credential that is both granted to
+/// the sandbox and present in the host OAuth store (`stored_oauth_keys`, e.g. `oauth/anthropic` or
+/// `oauth/anthropic:personal`).
+pub fn resolve_oauth_file_targets(
+    service: &str,
+    o: &KitOAuth,
+    allowed_secrets: Option<&[String]>,
+    stored_oauth_keys: &[String],
+) -> Vec<(Option<String>, String)> {
+    let mut out = Vec::new();
+    let unscoped_key = format!("oauth/{service}");
+    let unscoped_granted = allowed_secrets.is_none_or(|a| a.iter().any(|g| g == service));
+    if unscoped_granted
+        && stored_oauth_keys.iter().any(|k| k == &unscoped_key)
+        && let Some(path) = o.file_path.as_deref()
+        && !path.contains("{{.Account}}")
+    {
+        out.push((None, path.to_owned()));
+    }
+
+    let account_template = o.account_file_path.as_deref().or_else(|| {
+        o.file_path
+            .as_deref()
+            .filter(|p| p.contains("{{.Account}}"))
+    });
+    let Some(tmpl) = account_template else {
+        return out;
+    };
+
+    let prefix = format!("oauth/{service}:");
+    let wildcard = format!("{service}:*");
+    let mut accounts = std::collections::BTreeSet::new();
+    for key in stored_oauth_keys {
+        let Some(acc) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if acc.is_empty() || acc.contains('/') || acc.contains('\\') || acc.contains("..") {
+            continue;
+        }
+        let exact = format!("{service}:{acc}");
+        let granted =
+            allowed_secrets.is_none_or(|a| a.iter().any(|g| g == &exact || g == &wildcard));
+        if granted {
+            accounts.insert(acc.to_owned());
+        }
+    }
+    for acc in accounts {
+        out.push((Some(acc.clone()), tmpl.replace("{{.Account}}", &acc)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,6 +1405,9 @@ mod tests {
             access_sentinel: "sk-ant-oat01-proxy-managed".into(),
             refresh_sentinel: "sk-ant-ort01-proxy-managed".into(),
             file_path: Some("~/.claude/.credentials.json".into()),
+            account_file_path: Some(
+                "~/.local/share/relay/accounts/claude/{{.Account}}/.credentials.json".into(),
+            ),
             file_structure: None,
         };
         let v = render_credential_file(
@@ -1361,6 +1421,47 @@ mod tests {
             v,
             serde_json::json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-proxy-managed", "refreshToken": "sk-ant-ort01-proxy-managed", "expiresAt": 1_800_000_000_000u64, "scopes": ["user:inference"]}})
         );
+
+        let stored = vec![
+            "oauth/anthropic".to_owned(),
+            "oauth/anthropic:personal".to_owned(),
+            "oauth/anthropic:work".to_owned(),
+            "oauth/anthropic:../evil".to_owned(),
+        ];
+        // Named grant only writes granted account path (not unscoped or ungranted accounts).
+        let targets = resolve_oauth_file_targets(
+            "anthropic",
+            &o,
+            Some(&["anthropic:personal".into()]),
+            &stored,
+        );
+        assert_eq!(
+            targets,
+            vec![(
+                Some("personal".into()),
+                "~/.local/share/relay/accounts/claude/personal/.credentials.json".into()
+            )]
+        );
+        // Wildcard grant writes all valid stored accounts and rejects path traversal names.
+        let wild_targets =
+            resolve_oauth_file_targets("anthropic", &o, Some(&["anthropic:*".into()]), &stored);
+        assert_eq!(
+            wild_targets,
+            vec![
+                (
+                    Some("personal".into()),
+                    "~/.local/share/relay/accounts/claude/personal/.credentials.json".into()
+                ),
+                (
+                    Some("work".into()),
+                    "~/.local/share/relay/accounts/claude/work/.credentials.json".into()
+                ),
+            ]
+        );
+        // Unscoped grant writes the default file_path.
+        let unscoped =
+            resolve_oauth_file_targets("anthropic", &o, Some(&["anthropic".into()]), &stored);
+        assert_eq!(unscoped, vec![(None, "~/.claude/.credentials.json".into())]);
     }
 
     #[test]

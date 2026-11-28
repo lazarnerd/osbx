@@ -1051,44 +1051,63 @@ fn first_boot_setup(sb: &Sandbox, rec: &Record, ca_pem: &str) {
     }
 }
 
-/// For every kit OAuth credential with a login stored on the host, write the agent's credential
-/// file with placeholders and the real expiry, so the agent starts logged in (in any sandbox).
+/// For every kit OAuth credential with a login stored on the host (unscoped or per-account),
+/// write the agent's credential file with placeholders and the real expiry, so the agent starts
+/// logged in across sandbox resets.
 fn write_oauth_files(sb: &Sandbox, rec: &Record, creds: &[crate::kits::KitCredential]) {
+    use osbx_secrets::{Scope, SecretStore};
     let Ok(store) = FileStore::open(crate::state::home().join("secrets")) else {
         return;
     };
+    let stored_oauth_keys: Vec<String> = store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(scope, key)| {
+            (scope == Scope::Global && key.starts_with("oauth/")).then_some(key)
+        })
+        .collect();
     for kc in creds {
         let Some(o) = &kc.oauth else { continue };
-        let (Some(path), Some(structure)) = (&o.file_path, &o.file_structure) else {
+        let Some(structure) = &o.file_structure else {
             continue;
         };
-        let Some(t) = load_oauth(&store, &kc.service, None) else {
-            continue;
-        };
-        let Some(doc) =
-            crate::kits::render_credential_file(structure, o, t.expires_at_ms, &t.scopes)
-        else {
-            continue;
-        };
-        let target = match path.strip_prefix("~/") {
-            Some(rest) => format!("\"$HOME\"/'{rest}'"),
-            None => format!("'{path}'"),
-        };
-        let script = format!("umask 077; mkdir -p \"$(dirname {target})\" && cat > {target}");
-        let req = ExecRequest {
-            argv: vec!["/bin/sh".into(), "-c".into(), script],
-            user: (!rec.launch.user.is_empty()).then(|| rec.launch.user.clone()),
-            ..Default::default()
-        };
-        match sb.exec_request(req, Some(doc.to_string().into_bytes())) {
-            Ok(r) if r.code == 0 => {
-                eprintln!("oauth: {} login provided to the agent ({path})", kc.service)
+        let targets = crate::kits::resolve_oauth_file_targets(
+            &kc.service,
+            o,
+            rec.allowed_secrets.as_deref(),
+            &stored_oauth_keys,
+        );
+        for (account, path) in targets {
+            let Some(t) = load_oauth(&store, &kc.service, account.as_deref()) else {
+                continue;
+            };
+            let Some(doc) =
+                crate::kits::render_credential_file(structure, o, t.expires_at_ms, &t.scopes)
+            else {
+                continue;
+            };
+            let target = match path.strip_prefix("~/") {
+                Some(rest) => format!("\"$HOME\"/'{rest}'"),
+                None => format!("'{path}'"),
+            };
+            let script = format!("umask 077; mkdir -p \"$(dirname {target})\" && cat > {target}");
+            let req = ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), script],
+                user: (!rec.launch.user.is_empty()).then(|| rec.launch.user.clone()),
+                ..Default::default()
+            };
+            let label = secret_key(&kc.service, account.as_deref());
+            match sb.exec_request(req, Some(doc.to_string().into_bytes())) {
+                Ok(r) if r.code == 0 => {
+                    eprintln!("oauth: {label} login provided to the agent ({path})")
+                }
+                Ok(r) => eprintln!(
+                    "oauth: writing {path} failed: {}",
+                    String::from_utf8_lossy(&r.stderr).trim()
+                ),
+                Err(e) => eprintln!("oauth: writing {path} failed: {e}"),
             }
-            Ok(r) => eprintln!(
-                "oauth: writing {path} failed: {}",
-                String::from_utf8_lossy(&r.stderr).trim()
-            ),
-            Err(e) => eprintln!("oauth: writing {path} failed: {e}"),
         }
     }
 }
