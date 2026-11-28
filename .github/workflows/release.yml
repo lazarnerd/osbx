@@ -98,6 +98,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+      # Registry/git only; sccache already covers compiled artifacts.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
       - uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Install guest asset build dependencies
@@ -189,8 +193,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends flatpak appstream
+
+      # Restore/save are split so the cache holds only the Flathub runtime,
+      # not the osbx app that build-flatpak.sh installs later in this job.
+      - name: Restore Flatpak runtime cache
+        id: flatpak-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-${{ runner.os }}-org.freedesktop.Platform-25.08
+
+      - name: Install Flatpak runtime
+        run: |
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y --noninteractive --no-related flathub org.freedesktop.Platform//25.08
+          if ! flatpak info --user org.freedesktop.Platform//25.08 >/dev/null 2>&1; then
+            flatpak install --user -y --noninteractive --no-related flathub org.freedesktop.Platform//25.08
+          fi
+
+      - name: Save Flatpak runtime cache
+        if: steps.flatpak-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: ${{ steps.flatpak-cache.outputs.cache-primary-key }}
 
       - uses: actions/download-artifact@v4
         with:
