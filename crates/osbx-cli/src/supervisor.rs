@@ -480,32 +480,57 @@ pub fn supervise(name: &str) -> io::Result<()> {
         env.entry("CLAUDE_ENV_FILE".into())
             .or_insert_with(|| crate::lifecycle::SBX_ENV_FILE.into());
     }
-    // which credential mode each kit credential is wired in (read by kit hooks)
+    // which credential mode each kit credential is wired in (read by kit hooks), and its
+    // variable carries the placeholder, never the secret. The placeholder is only exported when
+    // an API key is actually stored (unscoped or for a granted account): with an OAuth-only
+    // login, a stray `ANTHROPIC_API_KEY=proxy-managed` makes the agent prefer a key the proxy
+    // cannot present over its working OAuth login.
     {
-        let probe = Resolver::new(
-            FileStore::open(crate::state::home().join("secrets"))
-                .map_err(|e| io::Error::other(e.to_string()))?,
-        );
+        let secrets_dir = crate::state::home().join("secrets");
+        let open = || FileStore::open(&secrets_dir).map_err(|e| io::Error::other(e.to_string()));
+        let stored_keys: Vec<String> = {
+            use osbx_secrets::SecretStore;
+            open()?
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, k)| k)
+                .collect()
+        };
+        let probe = Resolver::new(open()?);
+        let granted = |key: &str| {
+            rec.allowed_secrets.as_deref().is_none_or(|a| {
+                a.iter().any(|g| {
+                    g == key
+                        || g.strip_suffix(":*").is_some_and(|svc| {
+                            key.strip_prefix(svc)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                        })
+                })
+            })
+        };
         for kc in &kit_creds {
-            let mode = if matches!(probe.resolve(name, &kc.service), Ok(Some(_))) {
-                "apikey"
-            } else {
-                "none"
-            };
+            let prefix = format!("{}:", kc.service);
+            let has_api_key = std::iter::once(kc.service.clone())
+                .chain(
+                    stored_keys
+                        .iter()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned(),
+                )
+                .filter(|k| granted(k))
+                .any(|k| matches!(probe.resolve(name, &k), Ok(Some(_))));
             env.insert(
                 format!(
                     "SBX_CRED_{}_MODE",
                     kc.service.to_ascii_uppercase().replace('-', "_")
                 ),
-                mode.into(),
+                if has_api_key { "apikey" } else { "none" }.into(),
             );
-        }
-    }
-    // a kit credential's variable carries the placeholder, never the secret
-    for kc in &kit_creds {
-        if let Some(var) = &kc.env_name {
-            env.entry(var.clone())
-                .or_insert_with(|| osbx_secrets::SENTINEL.into());
+            if has_api_key && let Some(var) = &kc.env_name {
+                env.entry(var.clone())
+                    .or_insert_with(|| osbx_secrets::SENTINEL.into());
+            }
         }
     }
 
