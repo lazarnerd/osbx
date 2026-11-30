@@ -388,9 +388,12 @@ therefore supports two user-driven paths producing cached base templates under
 `$OSBX_HOME/templates/`:
 
 1. **Automated Unattended ISO Builder (`osbx windows build-base`):**
-   - Inputs: user-provided Windows ISO (`--iso Win11.iso` / `--iso Server2025.iso`) OR
-     `--eval server-2025-core|server-2025-desktop|win11-enterprise` (downloads official Microsoft
-     Evaluation Center ISO with user EULA acceptance).
+   - Inputs: a user-provided Windows ISO (`--iso Win11.iso`), a URL (`--iso-url`, `--iso-sha256`), or
+     an official ISO osbx downloads: `--source win11|win11-latest|win11-enterprise|server-2025` (asks to accept
+     Microsoft's terms, or `--accept-eula`). `virtio-win.iso` is downloaded when the host has none.
+     `osbx windows sources` lists them, `osbx windows fetch` only downloads. Downloads resume, are
+     checked against a pinned SHA-256 and are kept in `$OSBX_HOME/iso-cache`.
+   - An existing template is only replaced with `--force`, and never while something depends on it.
    - `osbx` generates an ephemeral virtual FAT/ISO seed disk containing:
      - `autounattend.xml` (unattended partitioning, edition index selection, `viostor.sys` driver
        injection during WinPE, `agent` user creation, optional Win11 `LabConfig` bypass if vTPM
@@ -442,7 +445,7 @@ therefore supports two user-driven paths producing cached base templates under
 ### 5.7 Unified CLI, Templates, Kit v3 & `sbxenv.yaml`
 
 - **CLI (v1):**
-  - `osbx windows build-base --iso <PATH>|--eval <PRESET> --name <TEMPLATE>`
+  - `osbx windows build-base --iso <PATH>|--iso-url <URL>|--source <SOURCE> --name <TEMPLATE>`
   - `osbx windows import <RAW|QCOW2|VHD> --name <TEMPLATE>` (§5.6), `osbx windows build` (§5.8)
   - `osbx create --os windows --template <TEMPLATE> [--gui] [--vtpm] [-w DIR | --clone] [AGENT]`
   - `osbx run`, `osbx start/stop/rm/ls`, `osbx exec [-u Administrator] [--gui]`, `osbx cp`,

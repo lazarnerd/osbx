@@ -16,6 +16,8 @@ mod iso9660;
 mod kits;
 #[cfg(any(target_os = "linux", windows))]
 mod lifecycle;
+#[cfg(any(target_os = "linux", windows))]
+mod mslink;
 mod state;
 #[cfg(any(target_os = "linux", windows))]
 mod supervisor;
@@ -25,6 +27,8 @@ mod sys;
 mod winbuild;
 #[cfg(any(target_os = "linux", windows))]
 mod windows;
+#[cfg(any(target_os = "linux", windows))]
+mod winiso;
 #[cfg(any(target_os = "linux", windows))]
 mod wintpl;
 
@@ -243,23 +247,53 @@ enum Cmd {
     },
 }
 
+// parsed once per process: variant size does not matter
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum WindowsCmd {
+    /// List the Windows installer ISOs and drivers osbx can download
+    Sources,
+    /// Download an ISO into the cache and print its path (see `osbx windows sources`)
+    Fetch {
+        /// Source name, e.g. win11 or virtio-win
+        source: String,
+        /// Accept Microsoft's license terms without asking
+        #[arg(long)]
+        accept_eula: bool,
+    },
     /// Build a reusable Windows base template unattended from an ISO inside osbx-vmm (Linux/KVM or Windows/WHP)
+    #[command(group(clap::ArgGroup::new("installer").required(true).args(["iso", "iso_url", "source"])))]
     BuildBase {
-        /// Windows installation ISO (e.g. Windows Server 2025 Evaluation ISO or Windows 11 ISO)
+        /// Your own Windows installation ISO
         #[arg(long)]
-        iso: std::path::PathBuf,
-        /// Red Hat signed virtio-win.iso
+        iso: Option<std::path::PathBuf>,
+        /// Download the installation ISO from this https URL
         #[arg(long)]
-        virtio_win: std::path::PathBuf,
+        iso_url: Option<String>,
+        /// Expected SHA-256 of the --iso-url file
+        #[arg(long, requires = "iso_url", conflicts_with_all = ["iso", "source"])]
+        iso_sha256: Option<String>,
+        /// Download an official installation ISO (see `osbx windows sources`)
+        #[arg(long)]
+        source: Option<String>,
+        /// Accept Microsoft's license terms for --source without asking
+        #[arg(long)]
+        accept_eula: bool,
+        /// Red Hat signed virtio-win.iso (auto-detected or downloaded if omitted)
+        #[arg(long)]
+        virtio_win: Option<std::path::PathBuf>,
+        /// Replace an existing template of this name
+        #[arg(long)]
+        force: bool,
         /// Template name saved under $OSBX_HOME/templates/<name>
         #[arg(long)]
         name: String,
         /// Edition profile: core (Server Core), desktop (Server Desktop Experience), or win11
-        #[arg(long, default_value = "core", value_parser = ["core", "desktop", "win11"])]
-        profile: String,
-        /// Image index inside install.wim (default: 1 for core/win11, 2 for desktop)
+        /// (default: the --source's, else core)
+        #[arg(long, value_parser = ["core", "desktop", "win11"])]
+        profile: Option<String>,
+        /// Image index inside install.wim (default: the --source's, else 1 for core, 2 for desktop,
+        /// 6 for win11)
         #[arg(long)]
         image_index: Option<u32>,
         /// Virtual QCOW2 disk size in GiB
@@ -289,7 +323,8 @@ enum WindowsCmd {
         /// Attach an emulated CRB vTPM 2.0 device during installation (Windows 11)
         #[arg(long)]
         vtpm: bool,
-        /// Optional Windows product key (omit to skip the Product Key screen automatically)
+        /// Your Windows product key. Without it, the win11 and win11-latest sources install with Microsoft's published
+        /// install key and stays unactivated
         #[arg(long)]
         product_key: Option<String>,
         /// Maximum minutes to wait for unattended setup
@@ -306,7 +341,7 @@ enum WindowsCmd {
         /// Template name saved under $OSBX_HOME/templates/<name>
         #[arg(long)]
         name: String,
-        /// virtio-win.iso (auto-detected if omitted)
+        /// virtio-win.iso (auto-detected or downloaded if omitted)
         #[arg(long)]
         virtio_win: Option<std::path::PathBuf>,
         /// osbx-agent.exe to install (auto-detected if omitted)
@@ -862,10 +897,29 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
                 },
         } => code(l::env_run(&file, &env_args, detach, yes)),
         Cmd::Windows {
+            command: WindowsCmd::Sources,
+        } => done(winiso::list()),
+        Cmd::Windows {
+            command:
+                WindowsCmd::Fetch {
+                    source,
+                    accept_eula,
+                },
+        } => done(
+            winiso::source(&source)
+                .and_then(|s| winiso::fetch(s, accept_eula))
+                .map(|p| println!("{}", p.display())),
+        ),
+        Cmd::Windows {
             command:
                 WindowsCmd::BuildBase {
                     iso,
+                    iso_url,
+                    iso_sha256,
+                    source,
+                    accept_eula,
                     virtio_win,
+                    force,
                     name,
                     profile,
                     image_index,
@@ -882,18 +936,20 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
                     timeout_mins,
                 },
         } => {
-            let profile = match windows::WindowsProfile::parse(&profile) {
-                Ok(p) => p,
-                Err(e) => {
-                    return done(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        e,
-                    )));
-                }
+            let installer = match (iso, iso_url, source) {
+                (Some(p), ..) => windows::Installer::File(p),
+                (_, Some(url), _) => windows::Installer::Url {
+                    url,
+                    sha256: iso_sha256,
+                },
+                (_, _, Some(id)) => windows::Installer::Source { id, accept_eula },
+                // clap's `installer` group requires one of the three
+                _ => unreachable!(),
             };
             done(windows::build_base(&windows::BuildBaseOpts {
-                iso,
+                installer,
                 virtio_win,
+                force,
                 name,
                 profile,
                 image_index,

@@ -28,6 +28,7 @@ clap.workspace = true
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 osbx-proto = { path = "../osbx-proto" }
 osbx-sandbox = { path = "../osbx-sandbox" }
 osbx-image = { path = "../osbx-image" }
@@ -39,7 +40,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
 
