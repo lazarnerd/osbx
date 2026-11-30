@@ -64,6 +64,8 @@ pub use boot::{
     ShareConfig, Vm, boot_linux,
 };
 #[cfg(any(target_os = "linux", windows))]
+pub use pci::xhci::InputHandle;
+#[cfg(any(target_os = "linux", windows))]
 pub use uefi::{UefiConfig, UefiOutcome, UefiVm, boot_uefi};
 
 #[cfg(target_os = "linux")]

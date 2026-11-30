@@ -1,14 +1,15 @@
 //! Integration tests for Q35 PCIe UEFI (OVMF) boot on KVM/WHP:
 //! - Unified `OVMF.fd` -> UEFI Interactive Shell -> ACPI S5 shutdown
 //! - Split `OVMF_CODE_4M.fd` + persistent CFI `pflash` `OVMF_VARS_4M.fd` + 4 GiB RAM
+//! - xHCI USB keyboard typing into the UEFI shell
 //! - `virtio-blk` (PCIe QCOW2 CoW disk with FAT32) + `virtio-scsi` (PCIe ISO9660 CD-ROM)
 
 #![cfg(any(target_os = "linux", windows))]
 
-use osbx_vmm::{DiskConfig, ExitReason, UefiConfig, boot_uefi, qcow2};
+use osbx_vmm::{DiskConfig, ExitReason, UefiConfig, UefiVm, boot_uefi, qcow2};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct TempDir(PathBuf);
 impl Drop for TempDir {
@@ -61,6 +62,42 @@ fn ovmf_boots_to_uefi_shell_and_shuts_down_via_acpi() {
         out.console
     );
     assert_eq!(out.exit, ExitReason::GuestReset);
+}
+
+#[test]
+fn ovmf_shell_takes_usb_keyboard_input() {
+    let Some(firmware) = ovmf_path() else {
+        eprintln!("OVMF firmware not found at /usr/share/ovmf/OVMF.fd; skipping");
+        return;
+    };
+    if !osbx_vmm::probe().grantable() {
+        eprintln!("no usable /dev/kvm; skipping");
+        return;
+    }
+    let mut cfg = UefiConfig::new(firmware);
+    cfg.cpus = 2;
+    cfg.usb_input = true;
+    let vm = UefiVm::start(&cfg).expect("UEFI boot failed");
+    let input = vm.input().expect("usb_input attaches a keyboard");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !vm.console().contains("Shell>") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // "ver", Enter: the shell echoes the command and prints its version banner again
+    let banners = |c: &str| c.matches("UEFI v2.").count();
+    let before = banners(&vm.console());
+    for usage in [0x19, 0x08, 0x15, 0x28] {
+        input.key(usage, true);
+        std::thread::sleep(Duration::from_millis(60));
+        input.key(usage, false);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    while banners(&vm.console()) == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let console = vm.console();
+    let _ = vm.stop();
+    assert!(banners(&console) > before, "no `ver` output:\n{console}");
 }
 
 #[test]

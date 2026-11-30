@@ -33,6 +33,7 @@ use crate::pci::vga::{
     BochsVga, VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VGA_FB_SIZE, VGA_MMIO_SIZE, VbeState,
 };
 use crate::pci::virtio_pci::{VIRTIO_BAR0_SIZE, VIRTIO_BAR2_SIZE, VirtioPciTransport};
+use crate::pci::xhci::{InputHandle, XHCI_BAR0_SIZE, Xhci};
 use crate::pflash::Pflash;
 use crate::tpm::{TPM_CRB_BASE, TPM_CRB_SIZE, Tpm2Crb};
 use crate::virtio::blk::Block;
@@ -77,6 +78,8 @@ pub struct UefiConfig {
     pub disks: Vec<DiskConfig>,
     /// Read-only ISO CD-ROMs attached via ICH9 AHCI ATAPI (`00:1f.2`, ports `0..cdroms.len()`).
     pub cdroms: Vec<PathBuf>,
+    /// Attach an xHCI USB keyboard and tablet, driven through [`UefiVm::input`].
+    pub usb_input: bool,
     /// Host directories shared over `virtio-fs` (PCIe).
     pub shares: Vec<ShareConfig>,
     /// Attach a `virtio-vsock` (PCIe) device with this guest CID (3 is conventional).
@@ -103,6 +106,7 @@ impl UefiConfig {
             stdin: false,
             disks: Vec::new(),
             cdroms: Vec::new(),
+            usb_input: false,
             shares: Vec::new(),
             vsock_cid: None,
             hyperv: true,
@@ -605,6 +609,7 @@ impl UefiDevices {
 /// A running Q35 PCIe UEFI virtual machine (Linux/KVM or Windows/WHP).
 pub struct UefiVm {
     machine: Arc<backend::UefiMachine>,
+    input: Option<InputHandle>,
     vsock: Option<VsockHost>,
     uart: Arc<Mutex<Uart>>,
     captured: Arc<Mutex<Vec<u8>>>,
@@ -764,6 +769,29 @@ impl UefiVm {
             pci.add_device(0x1f, 2, Arc::new(Mutex::new(ahci)));
         }
 
+        let input = if cfg.usb_input {
+            // the _PRT routes devices up to 15; virtio devices fill up from 2
+            const XHCI_DEV: u8 = 15;
+            if next_dev > XHCI_DEV {
+                return Err(BootError("no PCI slot left for the USB controller".into()));
+            }
+            let gsi = 16 + u32::from((XHCI_DEV - 1) % 4);
+            let bar0 = pci
+                .alloc_mmio32(XHCI_BAR0_SIZE)
+                .ok_or_else(|| BootError("out of PCI MMIO32 for xHCI BAR0".into()))?;
+            let xhci = Arc::new(Mutex::new(Xhci::new(
+                mem.clone(),
+                bar0,
+                gsi as u8,
+                machine.make_irq(gsi)?,
+                msi_router.clone(),
+            )));
+            pci.add_device(XHCI_DEV, 0, xhci.clone());
+            Some(InputHandle::new(xhci))
+        } else {
+            None
+        };
+
         let pci_mmio64_base = (FOUR_GIB + high_mem).next_multiple_of(1 << 30);
         let acpi_blobs = acpi::build(
             cfg.cpus,
@@ -864,6 +892,7 @@ impl UefiVm {
 
         Ok(Self {
             machine,
+            input,
             vsock: vsock_host,
             uart,
             captured,
@@ -886,6 +915,11 @@ impl UefiVm {
     /// The host side of the guest's `virtio-vsock` PCIe device, if configured.
     pub fn vsock(&self) -> Option<&VsockHost> {
         self.vsock.as_ref()
+    }
+
+    /// Keyboard and pointer injection, when [`UefiConfig::usb_input`] is set.
+    pub fn input(&self) -> Option<&InputHandle> {
+        self.input.as_ref()
     }
 
     /// Everything the guest has written to COM1 so far.
