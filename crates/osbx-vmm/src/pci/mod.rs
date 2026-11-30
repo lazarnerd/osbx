@@ -7,6 +7,7 @@
 pub mod ahci;
 pub mod vga;
 pub mod virtio_pci;
+pub mod xhci;
 
 use std::io;
 use std::sync::{Arc, Mutex};

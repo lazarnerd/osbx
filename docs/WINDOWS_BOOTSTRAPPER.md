@@ -17,7 +17,7 @@ All three end in the same kind of template: `$OSBX_HOME/templates/<name>.{json,q
 | Piece | Today |
 |---|---|
 | Unattended install (`build-base`) | Works for `core`, `desktop` and `win11` profiles. `--iso` and `--virtio-win` are mandatory and the answer file is generated in code. |
-| Display | Bochs VBE framebuffer, 1024×768×32. Only readable through a PPM debug dump. |
+| Display | Bochs VBE framebuffer, 32-bit, 1280×800 under OVMF and Windows Setup. Only readable through a PPM debug dump. |
 | Keyboard and pointer | **None.** The UEFI machine has no input device. Only the serial port accepts input. |
 | Boot with no virtio drivers | Works. SATA disk and CD-ROMs on AHCI, then the agent installs the drivers (from `import`). |
 | Agent setup after install | Works, in `import` (`finish_setup`, then a verification boot). |
@@ -89,8 +89,10 @@ endpoints, MSI through the existing `MsiRouter`, and no streams or isochronous t
 attached only for `install`, never to ordinary sandboxes or unattended builds, so it adds no attack
 surface there.
 
-**Gate.** Before building the rest, a spike must show the OVMF build osbx uses, WinPE and an
-installed Windows all accepting input from this device. If it fails, fall back to PS/2.
+**Gate: passed on Linux/KVM (2026-11-30).** With `crates/osbx-vmm/src/pci/xhci.rs` attached, the OVMF
+shell took typed commands. Server 2025 Setup took keyboard shortcuts and clicks, and the cursor
+matched the requested pixel. An installed Server 2025 Core took Ctrl-Alt-Del and pointer movement.
+Windows 11 and Windows hosts (WHP) are not tested yet.
 
 ### 3.4 Screen server
 
