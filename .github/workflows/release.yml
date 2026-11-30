@@ -97,7 +97,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
       # Registry/git only; sccache already covers compiled artifacts.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -108,10 +108,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cpio zstd kmod e2fsprogs
+            cpio zstd kmod e2fsprogs gcc-mingw-w64-x86-64
 
       - name: Build guest assets
-        run: ./guest/build-assets.sh --with-osbx
+        run: ./guest/build-assets.sh --with-osbx --with-windows-agent
 
       - name: Build osbx CLI (release)
         env:
@@ -133,6 +133,7 @@ jobs:
             guest/assets/vmlinuz \
             guest/assets/initramfs.cpio.gz \
             guest/assets/osbx-agent \
+            guest/assets/osbx-agent.exe \
             guest/assets/osbx-probe \
             guest/assets/kernel-version
 
@@ -165,6 +166,7 @@ jobs:
           tar -xf osbx-build.tar
           ./scripts/build-deb.sh --skip-build --version "$VERSION" --output dist/deb
           dpkg-deb -I dist/deb/osbx_*.deb
+          dpkg-deb -c dist/deb/osbx_*_*.deb | grep -F ./usr/share/osbx/guest/osbx-agent.exe
 
       - uses: actions/upload-artifact@v4
         with:
@@ -192,7 +194,7 @@ jobs:
       - name: Install Flatpak packaging dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends flatpak appstream
+          sudo apt-get install -y --no-install-recommends flatpak ostree appstream
 
       # Restore/save are split so the cache holds only the Flathub runtime,
       # not the osbx app that build-flatpak.sh installs later in this job.
@@ -228,6 +230,7 @@ jobs:
         run: |
           tar -xf osbx-build.tar
           ./scripts/build-flatpak.sh --skip-build --version "$VERSION" --output dist/flatpak --repo-url "$PAGES_URL"
+          ostree --repo=dist/flatpak/repo ls app/io.github.lazarnerd.osbx/x86_64/stable /files/guest/osbx-agent.exe
           mkdir -p site/flatpak-repo
           cp -a dist/flatpak/repo/. site/flatpak-repo/
           cp -f dist/flatpak/osbx.flatpakrepo site/flatpak-repo/osbx.flatpakrepo
@@ -250,6 +253,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
         run: gh release upload "$TAG" dist/flatpak/osbx-*.flatpak dist/flatpak/osbx.flatpakrepo --clobber
+
+  windows-agent:
+    name: Attach Windows guest agent (osbx-agent.exe)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: osbx-build-linux-x86_64
+
+      - run: |
+          tar -xf osbx-build.tar guest/assets/osbx-agent.exe
+          sha256sum guest/assets/osbx-agent.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osbx-agent-windows-x86_64
+          path: guest/assets/osbx-agent.exe
+
+      - name: Attach osbx-agent.exe to GitHub Release
+        if: needs.build.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release upload "$TAG" guest/assets/osbx-agent.exe --clobber
 
   deploy-pages:
     name: Deploy Flatpak repository (GitHub Pages)

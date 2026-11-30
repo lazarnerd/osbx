@@ -404,7 +404,8 @@ therefore supports two user-driven paths producing cached base templates under
 2. **Bring your own disk (`osbx windows import <disk> --name <template>`, implemented):**
    - The disk needs exactly two things: **Windows** (GPT/UEFI, past OOBE) and **`osbx-agent.exe`
      registered to start at boot** (`osbx-agent.exe --install-service`, run once as an
-     administrator; use the agent of the osbx version you import with). No virtio drivers, no
+     administrator; use the agent of the osbx version you import with: it is attached to the GitHub
+     release and shipped in the `.deb` and Flatpak). No virtio drivers, no
      WinFsp, no other preparation. Accepted formats: raw, QCOW2 v3 (backing chains are flattened),
      fixed VHD; VHDX, dynamic VHD and VMDK are refused with a `qemu-img convert` hint.
    - Boot 1 attaches the disk as **SATA (emulated AHCI)**, which every Windows boots from with its

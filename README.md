@@ -62,6 +62,7 @@ osbx run shell                               # create + start + attach (workspac
 
 ```bash
 ./guest/build-assets.sh --with-osbx          # once, if guest/assets/ is not yet built
+./guest/build-assets.sh --with-windows-agent # optional: osbx-agent.exe for Windows sandboxes (mingw-w64)
 ./scripts/build-deb.sh --install             # builds dist/deb/osbx_<ver>_amd64.deb and installs it
 ```
 
@@ -104,7 +105,7 @@ osbx vmm probe --run-guest                    # or: flatpak run io.github.lazarn
 
 To **upgrade locally** after pulling new commits, re-run `./scripts/build-flatpak.sh --install`—it exports a new commit to the local OSTree repo and runs `flatpak update --user`, preserving sandboxes in `~/.var/app/io.github.lazarnerd.osbx/data/osbx`.
 
-To **publish upgrades on any machine**, enable GitHub Pages (**Source: GitHub Actions**). The [`release`](.github/workflows/release.yml) workflow triggers when you publish a GitHub Release (e.g. tag `v0.1.0`) or via manual dispatch—stamping the tag version into `osbx --version` without a version-bump PR, building the `.deb` and Flatpak packages in parallel independent jobs, attaching them to the GitHub Release, and deploying the Flatpak OSTree repo to `https://lazarnerd.github.io/osbx/flatpak-repo`.
+To **publish upgrades on any machine**, enable GitHub Pages (**Source: GitHub Actions**). The [`release`](.github/workflows/release.yml) workflow triggers when you publish a GitHub Release (e.g. tag `v0.1.0`) or via manual dispatch—stamping the tag version into `osbx --version` without a version-bump PR, building the `.deb` and Flatpak packages in parallel independent jobs, attaching them and the Windows guest agent (`osbx-agent.exe`) to the GitHub Release, and deploying the Flatpak OSTree repo to `https://lazarnerd.github.io/osbx/flatpak-repo`.
 
 </details>
 
