@@ -389,7 +389,7 @@ therefore supports two user-driven paths producing cached base templates under
 
 1. **Automated Unattended ISO Builder (`osbx windows build-base`):**
    - Inputs: a user-provided Windows ISO (`--iso Win11.iso`), a URL (`--iso-url`, `--iso-sha256`), or
-     an official ISO osbx downloads: `--source win11|win11-enterprise|server-2025` (asks to accept
+     an official ISO osbx downloads: `--source win11|win11-latest|win11-enterprise|server-2025` (asks to accept
      Microsoft's terms, or `--accept-eula`). `virtio-win.iso` is downloaded when the host has none.
      `osbx windows sources` lists them, `osbx windows fetch` only downloads. Downloads resume, are
      checked against a pinned SHA-256 and are kept in `$OSBX_HOME/iso-cache`.

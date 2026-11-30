@@ -253,6 +253,7 @@ pub fn generate_autounattend_xml(
     image_index: u32,
     vtpm: bool,
     product_key: Option<&str>,
+    skip_activation: bool,
 ) -> String {
     let os_sub = profile.virtio_subdir();
     let mut driver_paths = String::new();
@@ -293,6 +294,14 @@ pub fn generate_autounattend_xml(
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
       </RunSynchronous>
+    </component>
+"#
+    } else {
+        ""
+    };
+    let skip_activation_xml = if skip_activation {
+        r#"    <component name="Microsoft-Windows-Security-SPP-UX" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SkipAutoActivation>true</SkipAutoActivation>
     </component>
 "#
     } else {
@@ -351,7 +360,7 @@ pub fn generate_autounattend_xml(
       <ComputerName>osbx-win</ComputerName>
       <TimeZone>UTC</TimeZone>
     </component>
-{specialize_bypass_nro}  </settings>
+{specialize_bypass_nro}{skip_activation_xml}  </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <InputLocale>0409:00000409</InputLocale>
@@ -561,6 +570,18 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
         .or(defaults.and_then(|d| d.1))
         .unwrap_or_else(|| profile.default_image_index());
 
+    // The source's install key fits its default image only, and a user's own key wins. An install
+    // key cannot activate, so Windows is told not to try.
+    let setup_key = source
+        .filter(|_| o.product_key.is_none() && defaults.and_then(|d| d.1) == Some(image_index))
+        .and_then(|s| s.setup_key);
+    if let Some(days) = source.and_then(|s| s.eval_days) {
+        eprintln!(
+            "note: this evaluation edition stops working {days} days after installation; \
+             --source win11 has no time limit"
+        );
+    }
+
     // everything local is in order: now the downloads
     let virtio_win = crate::wintpl::find_virtio_win(o.virtio_win.as_deref())?;
     let iso = match &o.installer {
@@ -580,8 +601,14 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     let mut seed_files = vec![
         IsoFile {
             name: "autounattend.xml".into(),
-            data: generate_autounattend_xml(profile, image_index, o.vtpm, o.product_key.as_deref())
-                .into_bytes(),
+            data: generate_autounattend_xml(
+                profile,
+                image_index,
+                o.vtpm,
+                o.product_key.as_deref().or(setup_key),
+                setup_key.is_some(),
+            )
+            .into_bytes(),
         },
         IsoFile {
             name: "setup_osbx.cmd".into(),
@@ -788,7 +815,7 @@ mod tests {
 
     #[test]
     fn autounattend_xml_contains_gpt_and_virtio_drivers() {
-        let xml = generate_autounattend_xml(WindowsProfile::Core, 1, false, None);
+        let xml = generate_autounattend_xml(WindowsProfile::Core, 1, false, None, false);
         assert!(xml.contains("<Key>/IMAGE/INDEX</Key><Value>1</Value>"));
         assert!(xml.contains("viostor\\2k25\\amd64"));
         assert!(xml.contains("<Type>EFI</Type>"));
@@ -799,7 +826,7 @@ mod tests {
 
     #[test]
     fn win11_profile_adds_labconfig_and_skips_product_key() {
-        let xml_no_tpm = generate_autounattend_xml(WindowsProfile::Win11, 6, false, None);
+        let xml_no_tpm = generate_autounattend_xml(WindowsProfile::Win11, 6, false, None, false);
         assert!(xml_no_tpm.contains("BypassTPMCheck"));
         assert!(xml_no_tpm.contains("BypassSecureBootCheck"));
         assert!(xml_no_tpm.contains("BypassNRO"));
@@ -807,10 +834,27 @@ mod tests {
         assert!(xml_no_tpm.contains("viostor\\w11\\amd64"));
         assert!(xml_no_tpm.contains("Microsoft-Windows-International-Core\""));
 
-        let xml_with_tpm = generate_autounattend_xml(WindowsProfile::Win11, 6, true, None);
+        let xml_with_tpm = generate_autounattend_xml(WindowsProfile::Win11, 6, true, None, false);
         assert!(!xml_with_tpm.contains("BypassTPMCheck"));
         assert!(xml_with_tpm.contains("BypassSecureBootCheck"));
         assert!(xml_with_tpm.contains("BypassNRO"));
+    }
+
+    #[test]
+    fn install_key_skips_activation() {
+        let s = crate::winiso::source("win11").unwrap();
+        let xml = generate_autounattend_xml(WindowsProfile::Win11, 6, true, s.setup_key, true);
+        assert!(xml.contains(&format!("<Key>{}</Key>", s.setup_key.unwrap())));
+        assert!(xml.contains("<SkipAutoActivation>true</SkipAutoActivation>"));
+
+        let own = generate_autounattend_xml(WindowsProfile::Win11, 6, true, Some("A-B"), false);
+        assert!(own.contains("<Key>A-B</Key>"));
+        assert!(!own.contains("SkipAutoActivation"));
+
+        // evaluation images must activate online, so they get neither
+        for s in crate::winiso::SOURCES {
+            assert!(s.eval_days.is_none() || s.setup_key.is_none());
+        }
     }
 
     #[test]

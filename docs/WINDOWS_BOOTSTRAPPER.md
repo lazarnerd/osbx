@@ -132,17 +132,31 @@ Implemented in `crates/osbx-cli/src/winiso.rs`, except the items marked *not yet
 
 | Source | Edition | Size | Evaluation term |
 |---|---|---|---|
-| `server-2025` | Server 2025 Evaluation (Core or Desktop) | 8.15 GB | 180 days |
+| `win11` (recommended) | Windows 11 Pro 25H2, from the retail multi-edition ISO, en-US | 7.74 GB | None |
+| `win11-latest` | Windows 11 Pro, newest build on Microsoft's download page, en-US | about 9 GB | None |
 | `win11-enterprise` | Windows 11 Enterprise 25H2 Evaluation | 7.09 GB | 90 days |
-| `win11` | Windows 11 25H2 retail, multi-edition, en-US | 7.74 GB | None (needs a license) |
+| `server-2025` | Server 2025 Evaluation (Core or Desktop) | 8.15 GB | 180 days |
 
-All three answered a plain request with no session on 2026-11-30 and accept range requests, so
-downloads can resume. osbx uses Microsoft's direct CDN URLs and pins each URL, size and SHA-256. All
+The pinned sources answered a plain request with no session on 2026-11-30 and accept range requests, so
+downloads can resume. For them osbx uses Microsoft's direct CDN URLs and pins each URL, size and SHA-256. All
 three hashes were confirmed by hashing a complete file; they also match the ones dockur/windows pins.
 
-**Limits of the retail source.** It is one build in one language, and Microsoft may remove the URL.
-The download page behind it, which offers every language and the newest build, uses a session and
-anti-bot challenge. osbx does not implement that. Other languages and builds go through `--iso`.
+**Install key.** Like dockur/windows, `win11` and `win11-latest` install with the key Microsoft publishes for installing
+Pro without a license, and `SkipAutoActivation`. It selects the edition; it is not a license and does
+not activate Windows. The result has no time limit, but is unactivated (watermark, no
+personalization). Using Windows needs a license, which is up to the user; `--product-key` takes their
+own. The key is left out when `--image-index` picks another edition, and for the evaluation sources,
+which must activate online. osbx does not extend or bypass evaluation periods. (dockur/windows also
+installs Server and Enterprise from evaluation ISOs, and falls back to third-party mirrors; osbx does
+not use mirrors.) For an unexpiring Server, use a non-evaluation ISO with `--iso`.
+
+**`win11` and `win11-latest`.** `win11` is one build in one language, and Microsoft may remove the URL.
+`win11-latest` (`crates/osbx-cli/src/mslink.rs`) asks Microsoft's download page for a link that works
+for a day, as dockur/windows and Fido do: it registers a session, answers the page's session check, and
+asks for the English ISO. The SHA-256 comes from the table on the same page. osbx identifies itself as
+`osbx`, retries only failed connections, and reports a refusal ("Sentinel") with the alternatives. The
+flow is undocumented and may break at any time, so `win11` stays the recommended source. Other
+languages go through `--iso`; the answer file assumes an en-US image.
 
 ### 4.2 Download behavior
 
@@ -161,7 +175,8 @@ anti-bot challenge. osbx does not implement that. Other languages and builds go 
 ### 4.3 Evaluation limits users will hit
 
 Evaluation Server must activate online within 10 days or it starts shutting down, and sandboxes deny
-network access by default. The template metadata records the source and the evaluation days;
+network access by default. After its term, an evaluation shuts itself down about every hour.
+`build-base` says so before it starts. The template metadata records the source and the evaluation days;
 `osbx create` warning near expiry is *not yet* done. Activation traffic stays blocked unless the user allows it.
 
 ## 5. Answer files
@@ -254,7 +269,8 @@ Each step is a separate pull request. Steps 4 and 5 do not depend on 1–3 and c
 ## 9. Decisions
 
 1. **Retail Windows 11 download:** the pinned en-US build is included; `--iso` covers other languages
-   and builds. Microsoft's challenge flow is not implemented.
+   and builds. Microsoft's download flow was first left out, then added as `win11-latest`; third-party mirrors
+   are not used.
 2. **Input device:** xHCI with a USB keyboard and tablet. PS/2 only if the spike fails.
 3. **noVNC:** embedded in the binary under MPL-2.0 for now; may be revisited.
 4. **Screen access:** localhost only, SSH tunnels for remote use.

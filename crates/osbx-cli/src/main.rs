@@ -16,6 +16,8 @@ mod iso9660;
 mod kits;
 #[cfg(any(target_os = "linux", windows))]
 mod lifecycle;
+#[cfg(any(target_os = "linux", windows))]
+mod mslink;
 mod state;
 #[cfg(any(target_os = "linux", windows))]
 mod supervisor;
@@ -321,7 +323,8 @@ enum WindowsCmd {
         /// Attach an emulated CRB vTPM 2.0 device during installation (Windows 11)
         #[arg(long)]
         vtpm: bool,
-        /// Optional Windows product key (omit to skip the Product Key screen automatically)
+        /// Your Windows product key. Without it, the win11 and win11-latest sources install with Microsoft's published
+        /// install key and stays unactivated
         #[arg(long)]
         product_key: Option<String>,
         /// Maximum minutes to wait for unattended setup

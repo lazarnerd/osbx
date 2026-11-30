@@ -15,17 +15,26 @@ use std::time::{Duration, Instant};
 /// Attempts in a row that may fail without any new byte before a download gives up.
 const MAX_STALLS: u32 = 8;
 
+/// A fixed URL and what it must serve.
+struct Pin {
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
 /// A downloadable file osbx knows about.
 pub struct Source {
     /// Name used on the command line.
     pub id: &'static str,
     /// What it is.
     pub title: &'static str,
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
+    /// Where it is; `None` for the newest Windows 11, which Microsoft's page is asked for.
+    pin: Option<Pin>,
     /// `build-base` profile and image index; `None` for virtio-win.
     pub install: Option<(WindowsProfile, Option<u32>)>,
+    /// Microsoft's published install key for the default image. It selects the edition during
+    /// setup; it is not a license and does not activate Windows.
+    pub setup_key: Option<&'static str>,
     /// Days an evaluation edition runs.
     pub eval_days: Option<u32>,
     /// Page with the terms the user accepts; `None` when there are none to accept.
@@ -36,41 +45,62 @@ pub struct Source {
 pub const SOURCES: &[Source] = &[
     Source {
         id: "win11",
-        title: "Windows 11 25H2 retail, multi-edition, en-US (needs a license)",
-        url: "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENT_CONSUMER_x64FRE_en-us.iso",
-        size: 7_736_125_440,
-        sha256: "d141f6030fed50f75e2b03e1eb2e53646c4b21e5386047cb860af5223f102a32",
+        title: "Windows 11 25H2 Pro, en-US (no time limit; unactivated without a license)",
+        pin: Some(Pin {
+            url: "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENT_CONSUMER_x64FRE_en-us.iso",
+            size: 7_736_125_440,
+            sha256: "d141f6030fed50f75e2b03e1eb2e53646c4b21e5386047cb860af5223f102a32",
+        }),
         install: Some((WindowsProfile::Win11, Some(6))),
+        setup_key: Some("VK7JG-NPHTM-C97JM-9MPGT-3V66T"),
+        eval_days: None,
+        terms: Some("https://www.microsoft.com/useterms"),
+    },
+    Source {
+        id: "win11-latest",
+        title: "Windows 11 Pro, newest build, en-US (no time limit; Microsoft may refuse the request)",
+        pin: None,
+        install: Some((WindowsProfile::Win11, Some(6))),
+        setup_key: Some("VK7JG-NPHTM-C97JM-9MPGT-3V66T"),
         eval_days: None,
         terms: Some("https://www.microsoft.com/useterms"),
     },
     Source {
         id: "win11-enterprise",
-        title: "Windows 11 Enterprise 25H2 evaluation, en-US (90 days)",
-        url: "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso",
-        size: 7_092_807_680,
-        sha256: "a61adeab895ef5a4db436e0a7011c92a2ff17bb0357f58b13bbc4062e535e7b9",
+        title: "Windows 11 Enterprise 25H2 evaluation, en-US (stops working after 90 days)",
+        pin: Some(Pin {
+            url: "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso",
+            size: 7_092_807_680,
+            sha256: "a61adeab895ef5a4db436e0a7011c92a2ff17bb0357f58b13bbc4062e535e7b9",
+        }),
         install: Some((WindowsProfile::Win11, Some(1))),
+        setup_key: None,
         eval_days: Some(90),
         terms: Some("https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise"),
     },
     Source {
         id: "server-2025",
-        title: "Windows Server 2025 evaluation, en-US (180 days)",
-        url: "https://software-static.download.prss.microsoft.com/dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso",
-        size: 8_152_356_864,
-        sha256: "7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51",
+        title: "Windows Server 2025 evaluation, en-US (stops working after 180 days)",
+        pin: Some(Pin {
+            url: "https://software-static.download.prss.microsoft.com/dbazure/998969d5-f34g-4e03-ac9d-1f9786c66749/26100.32230.260111-0550.lt_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso",
+            size: 8_152_356_864,
+            sha256: "7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51",
+        }),
         install: Some((WindowsProfile::Core, None)),
+        setup_key: None,
         eval_days: Some(180),
         terms: Some("https://www.microsoft.com/en-us/evalcenter/evaluate-windows-server-2025"),
     },
     Source {
         id: "virtio-win",
         title: "virtio-win drivers 0.1.302",
-        url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso",
-        size: 877_373_440,
-        sha256: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+        pin: Some(Pin {
+            url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso",
+            size: 877_373_440,
+            sha256: "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+        }),
         install: None,
+        setup_key: None,
         eval_days: None,
         terms: None,
     },
@@ -104,14 +134,13 @@ pub fn list() -> io::Result<()> {
         "SOURCE", "SIZE", "CACHED"
     );
     for s in SOURCES {
-        let state = if cached(s.sha256, Some(s.size)).is_some() {
-            "yes"
-        } else if part_path(s.sha256).exists() {
-            "partial"
-        } else {
-            "no"
+        let (size, state) = match &s.pin {
+            None => ("-".into(), "-"),
+            Some(p) if cached(p.sha256, Some(p.size)).is_some() => (gb(p.size), "yes"),
+            Some(p) if part_path(p.sha256).exists() => (gb(p.size), "partial"),
+            Some(p) => (gb(p.size), "no"),
         };
-        println!("{:<18} {:>8}  {:<9} {}", s.id, gb(s.size), state, s.title);
+        println!("{:<18} {size:>8}  {state:<9} {}", s.id, s.title);
     }
     Ok(())
 }
@@ -142,14 +171,17 @@ fn accept_terms(s: &Source, accepted: bool) -> io::Result<()> {
 
 /// Path of `s` in the cache, downloading it first if needed.
 pub fn fetch(s: &Source, accept_eula: bool) -> io::Result<PathBuf> {
-    if let Some(p) = cached(s.sha256, Some(s.size)) {
+    let Some(pin) = &s.pin else {
+        return fetch_latest(s, accept_eula);
+    };
+    if let Some(p) = cached(pin.sha256, Some(pin.size)) {
         return Ok(p);
     }
     accept_terms(s, accept_eula)?;
     download(&Job {
-        url: s.url,
-        sha256: Some(s.sha256),
-        size: Some(s.size),
+        url: pin.url,
+        sha256: Some(pin.sha256),
+        size: Some(pin.size),
         dir: &cache_dir(),
         https_only: true,
         retry_delay: Duration::from_secs(3),
@@ -159,6 +191,23 @@ pub fn fetch(s: &Source, accept_eula: bool) -> io::Result<PathBuf> {
             e.kind(),
             format!("{}: {e}\nIf the file was replaced or removed upstream, update osbx or download it yourself and pass its path.", s.id),
         )
+    })
+}
+
+fn fetch_latest(s: &Source, accept_eula: bool) -> io::Result<PathBuf> {
+    let offer = crate::mslink::offer()?;
+    if let Some(p) = cached(&offer.sha256, None) {
+        return Ok(p);
+    }
+    accept_terms(s, accept_eula)?;
+    let url = offer.link()?;
+    download(&Job {
+        url: &url,
+        sha256: Some(&offer.sha256),
+        size: None,
+        dir: &cache_dir(),
+        https_only: true,
+        retry_delay: Duration::from_secs(3),
     })
 }
 
@@ -208,6 +257,21 @@ fn fatal(m: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m)
 }
 
+/// HTTP settings shared by everything here.
+pub(crate) fn http(https_only: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .https_only(https_only)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .proxy(ureq::Proxy::try_from_env())
+        .user_agent("osbx")
+        .timeout_connect(Some(Duration::from_secs(30)))
+}
+
 fn download(j: &Job) -> io::Result<PathBuf> {
     std::fs::create_dir_all(j.dir)?;
     let key = match j.sha256 {
@@ -237,21 +301,12 @@ fn download(j: &Job) -> io::Result<PathBuf> {
         }
     }
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .https_only(j.https_only)
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .proxy(ureq::Proxy::try_from_env())
-        .user_agent("osbx")
-        .timeout_connect(Some(Duration::from_secs(30)))
+    let agent: ureq::Agent = http(j.https_only)
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .build()
         .into();
-    eprintln!("downloading {}", j.url);
+    // a query can hold an access token
+    eprintln!("downloading {}", j.url.split('?').next().unwrap_or(j.url));
     let mut stalls = 0;
     let mut last = f.metadata()?.len();
     let mut progress = Progress::new(last);
@@ -681,8 +736,10 @@ mod tests {
     #[test]
     fn built_in_sources_are_well_formed() {
         for s in SOURCES {
-            assert!(s.url.starts_with("https://"), "{}", s.id);
-            assert_eq!(s.sha256.len(), 64, "{}", s.id);
+            if let Some(p) = &s.pin {
+                assert!(p.url.starts_with("https://"), "{}", s.id);
+                assert_eq!(p.sha256.len(), 64, "{}", s.id);
+            }
             assert_eq!(s.install.is_some(), s.terms.is_some(), "{}", s.id);
         }
         assert!(source("win11").is_ok() && source("nope").is_err());
