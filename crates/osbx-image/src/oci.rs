@@ -173,6 +173,39 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Tries per request or blob download (the first one plus retries).
+const TRIES: u32 = 4;
+
+/// Before try `n` + 1: say why and wait a little longer each time (1 s, 2 s, 4 s).
+fn back_off(n: u32, why: &dyn std::fmt::Display) {
+    eprintln!("  {why}; retrying ({n}/{}) ...", TRIES - 1);
+    std::thread::sleep(std::time::Duration::from_secs(1 << (n - 1)));
+}
+
+/// Failures of the connection itself, which another try may not hit.
+fn is_transient(e: &ureq::Error) -> bool {
+    use ureq::Error as E;
+    matches!(e, E::Timeout(_) | E::ConnectionFailed | E::HostNotFound)
+        || matches!(e, E::Io(e) if e.kind() != io::ErrorKind::InvalidData)
+}
+
+/// Send a GET built by `req`, retrying connection failures and gateway errors (502-504).
+fn send(
+    req: impl Fn() -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut n = 1;
+    loop {
+        match req().call() {
+            Ok(r) if n < TRIES && (502..=504).contains(&r.status().as_u16()) => {
+                back_off(n, &format!("HTTP {}", r.status()));
+            }
+            Err(e) if n < TRIES && is_transient(&e) => back_off(n, &e),
+            done => return done,
+        }
+        n += 1;
+    }
+}
+
 fn hex_of(digest: &str) -> io::Result<&str> {
     let hex = digest
         .strip_prefix("sha256:")
@@ -230,6 +263,25 @@ fn docker_config_auth(registry: &str) -> Option<String> {
         .filter(|a| !a.is_empty())
 }
 
+/// Write `rd` to `tmp` and return its digest. The inner error is a failed read (worth another
+/// try), the outer one a local write error.
+fn save(mut rd: impl Read, tmp: &Path) -> io::Result<io::Result<String>> {
+    let mut f = std::fs::File::create(tmp)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = match rd.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
+        h.update(&buf[..n]);
+        f.write_all(&buf[..n])?;
+    }
+    f.sync_all()?;
+    Ok(Ok(format!("sha256:{:x}", h.finalize())))
+}
+
 impl Client {
     /// A client caching under `root`.
     pub fn new(root: &Path) -> Self {
@@ -260,14 +312,18 @@ impl Client {
             .get("scope")
             .cloned()
             .unwrap_or_else(|| format!("repository:{}:pull", r.repository));
-        let mut req = self.agent.get(realm).query("scope", &scope);
-        if let Some(svc) = p.get("service") {
-            req = req.query("service", svc);
-        }
-        if let Some(auth) = docker_config_auth(&r.registry) {
-            req = req.header("Authorization", &format!("Basic {auth}"));
-        }
-        let mut resp = req.call().map_err(other)?;
+        let auth = docker_config_auth(&r.registry);
+        let mut resp = send(|| {
+            let mut req = self.agent.get(realm).query("scope", &scope);
+            if let Some(svc) = p.get("service") {
+                req = req.query("service", svc);
+            }
+            if let Some(auth) = &auth {
+                req = req.header("Authorization", &format!("Basic {auth}"));
+            }
+            req
+        })
+        .map_err(|e| other(format!("GET {realm}: {e}")))?;
         if !resp.status().is_success() {
             return Err(other(format!(
                 "registry auth for {} failed: HTTP {}",
@@ -293,16 +349,22 @@ impl Client {
     ) -> io::Result<ureq::http::Response<ureq::Body>> {
         let key = format!("{}/{}", r.registry, r.repository);
         for attempt in 0..2 {
-            let mut req = self.agent.get(url);
-            if let Some(a) = accept {
-                req = req.header("Accept", a);
-            }
-            if let Some(t) = self.tokens.lock().unwrap().get(&key) {
-                req = req.header("Authorization", &format!("Bearer {t}"));
-            } else if let Some(auth) = docker_config_auth(&r.registry) {
-                req = req.header("Authorization", &format!("Basic {auth}"));
-            }
-            let resp = req.call().map_err(|e| other(format!("GET {url}: {e}")))?;
+            let token = self.tokens.lock().unwrap().get(&key).cloned();
+            let auth = match token {
+                Some(t) => Some(format!("Bearer {t}")),
+                None => docker_config_auth(&r.registry).map(|a| format!("Basic {a}")),
+            };
+            let resp = send(|| {
+                let mut req = self.agent.get(url);
+                if let Some(a) = accept {
+                    req = req.header("Accept", a);
+                }
+                if let Some(a) = &auth {
+                    req = req.header("Authorization", a);
+                }
+                req
+            })
+            .map_err(|e| other(format!("GET {url}: {e}")))?;
             if resp.status().as_u16() == 401 && attempt == 0 {
                 let challenge = resp
                     .headers()
@@ -333,23 +395,18 @@ impl Client {
             return Ok(path);
         }
         std::fs::create_dir_all(path.parent().unwrap())?;
-        let mut resp = self.get(r, &format!("{}/blobs/{digest}", r.base()), None)?;
+        let url = format!("{}/blobs/{digest}", r.base());
         let tmp = path.with_extension("part");
-        let mut f = std::fs::File::create(&tmp)?;
-        let mut h = Sha256::new();
-        let mut rd = resp.body_mut().as_reader();
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = rd.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let mut n = 1;
+        let got = loop {
+            let mut resp = self.get(r, &url, None)?;
+            match save(resp.body_mut().as_reader(), &tmp)? {
+                Ok(got) => break got,
+                Err(e) if n < TRIES => back_off(n, &format!("download interrupted: {e}")),
+                Err(e) => return Err(other(format!("GET {url}: {e}"))),
             }
-            h.update(&buf[..n]);
-            f.write_all(&buf[..n])?;
-        }
-        f.sync_all()?;
-        drop(f);
-        let got = format!("sha256:{:x}", h.finalize());
+            n += 1;
+        };
         if got != digest {
             let _ = std::fs::remove_file(&tmp);
             return Err(other(format!(
@@ -572,6 +629,36 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A registry on localhost that drops the first connection, then answers 503, then cuts a
+    /// blob short, then serves it.
+    #[test]
+    fn retries_flaky_registry() {
+        let data = b"hello".to_vec();
+        let digest = format!("sha256:{:x}", Sha256::digest(&data));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let replies: [&[u8]; 4] = [
+                b"",
+                b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            ];
+            for reply in replies {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = [0u8; 4096];
+                let _ = s.read(&mut req);
+                s.write_all(reply).unwrap();
+            }
+        });
+        let root = std::env::temp_dir().join(format!("osbx-oci-retry-{}", std::process::id()));
+        let r = Reference::parse(&format!("{addr}/a/b:c")).unwrap();
+        let path = Client::new(&root).blob(&r, &digest).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn references() {
