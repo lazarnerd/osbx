@@ -119,6 +119,7 @@ install -Dm0755 "$BIN" "$BUILD_DIR/files/bin/osbx"
 install -Dm0644 "$ASSETS/vmlinuz" "$BUILD_DIR/files/guest/vmlinuz"
 install -Dm0644 "$ASSETS/initramfs.cpio.gz" "$BUILD_DIR/files/guest/initramfs.cpio.gz"
 install -Dm0755 "$ASSETS/osbx-agent" "$BUILD_DIR/files/guest/osbx-agent"
+[ -f "$ASSETS/osbx-agent.exe" ] && install -Dm0644 "$ASSETS/osbx-agent.exe" "$BUILD_DIR/files/guest/osbx-agent.exe"
 [ -f "$ASSETS/osbx-probe" ] && install -Dm0755 "$ASSETS/osbx-probe" "$BUILD_DIR/files/guest/osbx-probe"
 [ -f "$ASSETS/kernel-version" ] && install -Dm0644 "$ASSETS/kernel-version" "$BUILD_DIR/files/guest/kernel-version"
 

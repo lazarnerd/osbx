@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Build the guest assets osbx boots: a kernel and an initramfs.
 #
-#   guest/build-assets.sh [--force] [--with-osbx] [--offline]
+#   guest/build-assets.sh [--force] [--with-osbx] [--with-windows-agent] [--offline]
 #
 #   --with-osbx   also build static (musl) `osbx-agent` and `osbx-probe` binaries: the agent goes
 #                 into the initramfs and into guest/assets/ (for root filesystems), the probe lets a
 #                 guest check that it can run KVM itself (osbx.mode=kvm)
+#   --with-windows-agent
+#                 also cross-build `osbx-agent.exe` (x86_64-pc-windows-gnu; needs mingw-w64) into
+#                 guest/assets/ for Windows sandboxes. Alone, on top of existing assets, it builds
+#                 nothing else.
 #   --offline     no downloads: keep the kernel, modules and busybox of the existing
 #                 guest/assets/initramfs.cpio.gz and only re-install init, e2fsprogs and (with
 #                 --with-osbx) the osbx binaries. For hosts without access to the Ubuntu archive.
@@ -23,15 +27,37 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT="$HERE/assets"
-FORCE=0 WITH_OSBX=0 OFFLINE=0
+FORCE=0 WITH_OSBX=0 WITH_WINDOWS_AGENT=0 OFFLINE=0
 for a in "$@"; do
   case "$a" in
     --force) FORCE=1 ;;
     --with-osbx) WITH_OSBX=1 ;;
+    --with-windows-agent) WITH_WINDOWS_AGENT=1 ;;
     --offline) OFFLINE=1 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
+
+build_windows_agent() {
+  local target=x86_64-pc-windows-gnu exe bad td=${CARGO_TARGET_DIR:-$HERE/../target}
+  echo "==> building osbx-agent.exe ($target)"
+  command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "missing tool: x86_64-w64-mingw32-gcc (apt install gcc-mingw-w64-x86-64)" >&2; exit 1; }
+  if [ "$OFFLINE" = 1 ]; then
+    export CARGO_NET_OFFLINE=true
+  elif command -v rustup >/dev/null; then
+    ( cd "$HERE/.." && rustup target add "$target" >/dev/null 2>&1 ) || true
+  fi
+  ( cd "$HERE/.." && cargo build -q --release -p osbx-agent --bin osbx-agent --target "$target" )
+  exe="$td/$target/release/osbx-agent.exe"
+  # it must run on a bare Windows: only DLLs that Windows itself ships
+  bad=$(x86_64-w64-mingw32-objdump -p "$exe" | awk '/DLL Name:/{print $3}' | grep -iE '^(libgcc|libwinpthread|libstdc|vcruntime|msvcp)' || true)
+  [ -z "$bad" ] || { echo "osbx-agent.exe needs DLLs Windows does not ship: $bad" >&2; exit 1; }
+  mkdir -p "$OUT"
+  install -m 0755 "$exe" "$OUT/osbx-agent.exe"
+  echo "osbx-agent.exe $(ls -lh "$OUT/osbx-agent.exe" | awk '{print $5}')"
+}
+[ "$WITH_WINDOWS_AGENT" = 0 ] || build_windows_agent
+
 if [ -f "$OUT/vmlinuz" ] && [ -f "$OUT/initramfs.cpio.gz" ] && [ "$FORCE" = 0 ] && [ "$WITH_OSBX" = 0 ] && [ "$OFFLINE" = 0 ]; then
   echo "assets already built in $OUT (use --force to rebuild)"; exit 0
 fi

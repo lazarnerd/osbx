@@ -172,7 +172,7 @@ pub(crate) fn find_windows_agent(override_path: Option<&Path>) -> io::Result<Pat
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "osbx-agent.exe not found (build with `cargo build --release -p osbx-agent --target x86_64-pc-windows-gnu` or pass --agent-exe)",
+                "osbx-agent.exe not found (download it from this osbx version's GitHub release into $OSBX_HOME/guest, build it with `guest/build-assets.sh --with-windows-agent`, or pass --agent-exe)",
             )
         })
 }

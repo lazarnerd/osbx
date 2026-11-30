@@ -108,6 +108,21 @@ fn release_workflow_triggers_on_release_and_decouples_deb_and_flatpak() {
         pages_needs.iter().any(|n| n == "flatpak"),
         "deploy-pages must depend on flatpak"
     );
+    let agent = jobs
+        .get("windows-agent")
+        .expect("missing independent 'windows-agent' job");
+    assert_eq!(needs_of(agent), vec!["build"]);
+    let build = serde_yaml_ng::to_string(jobs.get("build").unwrap()).unwrap();
+    assert!(
+        build.contains("--with-windows-agent") && build.contains("guest/assets/osbx-agent.exe"),
+        "build job must build and bundle osbx-agent.exe"
+    );
+    let agent = serde_yaml_ng::to_string(agent).unwrap();
+    assert!(
+        agent.contains("gh release upload") && agent.contains("osbx-agent.exe"),
+        "windows-agent job must attach osbx-agent.exe to the release"
+    );
+
     assert!(
         !pages_needs.iter().any(|n| n == "deb"),
         "deploy-pages must not depend on deb"
@@ -149,6 +164,7 @@ fn build_deb_script_honors_version_override_and_rejects_invalid_version() {
     std::fs::write(assets.join("vmlinuz"), b"dummy-kernel").unwrap();
     std::fs::write(assets.join("initramfs.cpio.gz"), b"dummy-initrd").unwrap();
     std::fs::write(assets.join("osbx-agent"), b"dummy-agent").unwrap();
+    std::fs::write(assets.join("osbx-agent.exe"), b"dummy-windows-agent").unwrap();
     let stub_bin = target_release.join("osbx");
     std::fs::write(&stub_bin, b"#!/bin/sh\necho osbx\n").unwrap();
     {
@@ -197,6 +213,20 @@ fn build_deb_script_honors_version_override_and_rejects_invalid_version() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1.2.3");
 
+    // The Windows guest agent is packaged when it was built ...
+    let contents = |deb: &Path| {
+        let out = Command::new("dpkg-deb")
+            .arg("-c")
+            .arg(deb)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let exe = "./usr/share/osbx/guest/osbx-agent.exe";
+    assert!(contents(&deb_flag).contains(exe));
+    // ... and local builds without it still work.
+    std::fs::remove_file(assets.join("osbx-agent.exe")).unwrap();
+
     // 2. `OSBX_VERSION=v2.4.6` works without `--version`.
     let res = run(&["--output", out_env.to_str().unwrap()], Some("v2.4.6"));
     assert!(
@@ -212,6 +242,8 @@ fn build_deb_script_honors_version_override_and_rejects_invalid_version() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "2.4.6");
+
+    assert!(!contents(&deb_env).contains(exe));
 
     // 3. Invalid Debian version (not starting with a digit) is rejected cleanly.
     let bad = run(

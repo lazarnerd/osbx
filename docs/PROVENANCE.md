@@ -21,6 +21,13 @@ Where the public docs are silent, the code states the assumption in a doc commen
 tagged `ASSUMPTION:` and a test pins it, so a later black-box check against real `sbx`
 can confirm or correct it. `grep -rn "ASSUMPTION:" crates/` lists them all.
 
+## Redistributed Windows guest agent
+Releases ship `osbx-agent.exe`, cross-built from `crates/osbx-agent` for `x86_64-pc-windows-gnu`. Its
+Rust dependencies are permissively licensed. It statically contains the Rust standard library, the
+mingw-w64 runtime (permissive) and parts of libgcc (GPLv3 with the GCC Runtime Library Exception, which
+allows distribution under any terms). It loads only DLLs that Windows ships, plus the optional
+user-installed ones below.
+
 ## Third-party guest-only runtime dependencies (Windows sandboxes)
 - **Red Hat `virtio-win` drivers (`viostor`, `viosock`, `viofs`):** Signed Windows guest drivers
   provided by the user via `--virtio-win <iso>` during `osbx windows build-base`. Licensed under
