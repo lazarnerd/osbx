@@ -11,6 +11,7 @@
 //!   `windows/amd64` kit image that installs `C:\Program Files\e2etool\e2etool.cmd`, image layering
 //!   is checked too.
 
+#[cfg(any(target_os = "linux", windows))]
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -18,6 +19,7 @@ fn osbx_bin() -> &'static str {
     env!("CARGO_BIN_EXE_osbx")
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn scratch(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "osbx-winkits-{tag}-{}-{}",
@@ -58,6 +60,8 @@ fn windows_subcommands_are_exposed() {
     }
 }
 
+// The builder exists only where there is a hypervisor backend.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn build_refuses_a_missing_base_template_without_booting() {
     let dir = scratch("nobase");
@@ -81,6 +85,8 @@ fn build_refuses_a_missing_base_template_without_booting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The builder exists only where there is a hypervisor backend.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn build_refuses_unsupported_instructions_and_parse_errors() {
     let dir = scratch("unsupported");
