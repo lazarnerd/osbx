@@ -1,6 +1,6 @@
 # Windows Base-Image Bootstrapper: Specification
 
-Status: **draft for review, not implemented.** Section 9 lists the decisions that need an answer.
+Status: **reviewed, implementation in progress.** Section 9 records the decisions.
 
 osbx cannot ship Windows images, so each user builds a base template on their own machine. This
 covers three ways to do that:
@@ -35,7 +35,7 @@ osbx windows build-base --name NAME
     [--accept-eula] [--view]
 
 osbx windows install --name NAME --iso FILE
-    [--disk-gib N] [--vtpm] [--ahci] [--mem MIB] [--cpus N] [--port PORT]
+    [--disk-gib N] [--vtpm] [--ahci] [--mem MIB] [--cpus N] [--port PORT] [--allow-networking]
 
 osbx windows sources                         list downloadable ISOs and their cache state
 osbx windows fetch SOURCE [--accept-eula]    download only
@@ -72,8 +72,9 @@ osbx windows answer-files [list | show NAME]
 - Reboots are unlimited, since custom installers may reboot many times. There is no overall timeout.
 - A guest shutdown before the agent connects keeps the disk. Running `install --name my-win` again
   resumes it, and `--restart` discards it. Ctrl-C behaves the same way.
-- Network egress is denied, as in `import`. A custom installer that downloads during Setup is out of
-  scope for the first version.
+- Network egress is denied unless `--allow-networking` is given. osbx guests have no network card:
+  egress goes through the agent's proxy, so the flag takes effect once the agent is connected. It
+  cannot give Windows Setup or OOBE itself a network.
 
 ### 3.3 Input: xHCI with a USB keyboard and tablet
 
@@ -247,18 +248,12 @@ have.
 
 Each step is a separate pull request. Steps 4 and 5 do not depend on 1–3 and can go first.
 
-## 9. Decisions needed
+## 9. Decisions
 
-1. **Retail Windows 11 download.** Proposed: include the pinned en-US build, with `--iso` for other
-   languages and builds. The alternatives are evaluation ISOs only, or also re-implementing
-   Microsoft's challenge flow as dockur does.
-2. **Input device.** Proposed: xHCI with tablet, PS/2 only if the spike fails. The alternative is PS/2
-   first, with a drifting cursor.
-3. **noVNC in the binary.** Proposed: vendor and embed under MPL-2.0. The alternative is fetching it on
-   first use, which keeps the binary smaller but fails offline.
-4. **Screen reachable only on localhost.** Proposed: yes, with SSH tunnels for remote use. Say if you
-   need LAN access, because that adds TLS and a password.
-5. **Network during interactive installs.** Proposed: denied. The alternative is an `--allow` flag, as
-   on `windows build`.
-6. **Passwords.** Proposed: random per build. This changes the fixed password some users may script
-   against.
+1. **Retail Windows 11 download:** the pinned en-US build is included; `--iso` covers other languages
+   and builds. Microsoft's challenge flow is not implemented.
+2. **Input device:** xHCI with a USB keyboard and tablet. PS/2 only if the spike fails.
+3. **noVNC:** embedded in the binary under MPL-2.0 for now; may be revisited.
+4. **Screen access:** localhost only, SSH tunnels for remote use.
+5. **Network during interactive installs:** blocked, with an `--allow-networking` flag.
+6. **Passwords:** random per build.
