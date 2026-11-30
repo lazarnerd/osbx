@@ -73,17 +73,40 @@ impl WindowsProfile {
     }
 }
 
+/// Where the Windows installation ISO comes from.
+#[derive(Debug, Clone)]
+pub enum Installer {
+    /// The user's own file.
+    File(PathBuf),
+    /// A user-given https URL.
+    Url {
+        /// Where to download from.
+        url: String,
+        /// Expected hash, if the user gave one.
+        sha256: Option<String>,
+    },
+    /// A built-in source.
+    Source {
+        /// Its id in [`crate::winiso::SOURCES`].
+        id: String,
+        /// Whether the user accepted Microsoft's terms on the command line.
+        accept_eula: bool,
+    },
+}
+
 /// Options for `osbx windows build-base`.
 #[derive(Debug, Clone)]
 pub struct BuildBaseOpts {
-    /// Path to the Windows installation ISO (e.g., Windows Server 2025 Evaluation ISO).
-    pub iso: PathBuf,
-    /// Path to Red Hat's signed `virtio-win.iso`.
-    pub virtio_win: PathBuf,
+    /// The Windows installation ISO.
+    pub installer: Installer,
+    /// Path to Red Hat's signed `virtio-win.iso` (`None` finds or downloads it).
+    pub virtio_win: Option<PathBuf>,
+    /// Replace an existing template of this name.
+    pub force: bool,
     /// Template name saved under `$OSBX_HOME/templates/<name>.*`.
     pub name: String,
-    /// Windows edition profile (`core`, `desktop`, `win11`).
-    pub profile: WindowsProfile,
+    /// Windows edition profile (`core`, `desktop`, `win11`; `None`: the source's, else `core`).
+    pub profile: Option<String>,
     /// Explicit image index inside `install.wim` (`None` uses the profile default).
     pub image_index: Option<u32>,
     /// Virtual disk size in GiB (default: 40).
@@ -462,13 +485,55 @@ shutdown /s /t 5 /f /c "osbx template build complete"
 /// Build a reusable Windows base template unattended inside `osbx-vmm` (Linux/KVM or Windows/WHP).
 pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     check_name(&o.name).map_err(io::Error::other)?;
-    for (label, p) in [("Windows ISO", &o.iso), ("virtio-win ISO", &o.virtio_win)] {
-        if !p.exists() {
-            return Err(io::Error::new(
+    if crate::wintpl::Template::exists(&o.name) && !o.force {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("template {:?} exists (pass --force to replace it)", o.name),
+        ));
+    }
+    crate::wintpl::check_replaceable(&o.name)?;
+    let source = match &o.installer {
+        Installer::Source { id, .. } => Some(crate::winiso::source(id)?),
+        _ => None,
+    };
+    let defaults =
+        match source {
+            Some(s) => Some(s.install.ok_or_else(|| {
+                io::Error::other(format!("{:?} is not a Windows installer", s.id))
+            })?),
+            None => None,
+        };
+    let profile = match &o.profile {
+        Some(p) => {
+            WindowsProfile::parse(p).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+        }
+        None => defaults.map_or(WindowsProfile::default(), |d| d.0),
+    };
+    if let (Some(s), Some((p, _))) = (source, defaults)
+        && (p == WindowsProfile::Win11) != (profile == WindowsProfile::Win11)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--profile {} does not fit --source {}",
+                profile.as_str(),
+                s.id
+            ),
+        ));
+    }
+    let exists = |label: &str, p: &Path| {
+        p.exists().then_some(()).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{label} not found: {}", p.display()),
-            ));
-        }
+            )
+        })
+    };
+    if let Installer::File(p) = &o.installer {
+        exists("Windows ISO", p)?;
+    }
+    if let Some(p) = &o.virtio_win {
+        exists("virtio-win ISO", p)?;
     }
     let (fw_code, fw_vars_src) = find_ovmf(o.firmware_code.as_deref(), o.firmware_vars.as_deref())?;
     let agent_exe = find_windows_agent(o.agent_exe.as_deref())?;
@@ -493,7 +558,18 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
 
     let image_index = o
         .image_index
-        .unwrap_or_else(|| o.profile.default_image_index());
+        .or(defaults.and_then(|d| d.1))
+        .unwrap_or_else(|| profile.default_image_index());
+
+    // everything local is in order: now the downloads
+    let virtio_win = crate::wintpl::find_virtio_win(o.virtio_win.as_deref())?;
+    let iso = match &o.installer {
+        Installer::File(p) => p.clone(),
+        Installer::Url { url, sha256 } => crate::winiso::fetch_url(url, sha256.as_deref())?,
+        Installer::Source { id, accept_eula } => {
+            crate::winiso::fetch(crate::winiso::source(id)?, *accept_eula)?
+        }
+    };
 
     let tpl_dir = home().join("templates");
     std::fs::create_dir_all(&tpl_dir)?;
@@ -504,18 +580,12 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     let mut seed_files = vec![
         IsoFile {
             name: "autounattend.xml".into(),
-            data: generate_autounattend_xml(
-                o.profile,
-                image_index,
-                o.vtpm,
-                o.product_key.as_deref(),
-            )
-            .into_bytes(),
+            data: generate_autounattend_xml(profile, image_index, o.vtpm, o.product_key.as_deref())
+                .into_bytes(),
         },
         IsoFile {
             name: "setup_osbx.cmd".into(),
-            data: setup_osbx_cmd(o.profile, winfsp_msi.is_some(), dokany_msi.is_some())
-                .into_bytes(),
+            data: setup_osbx_cmd(profile, winfsp_msi.is_some(), dokany_msi.is_some()).into_bytes(),
         },
         IsoFile {
             name: "osbx-agent.exe".into(),
@@ -551,7 +621,7 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
         read_only: false,
         ..Default::default()
     }];
-    cfg.cdroms = vec![o.iso.clone(), o.virtio_win.clone(), seed_iso];
+    cfg.cdroms = vec![iso.clone(), virtio_win.clone(), seed_iso];
     cfg.vsock_cid = Some(osbx_sandbox::GUEST_CID);
     cfg.hyperv = true;
     cfg.vtpm = o.vtpm.then(|| work.join("tpm.state"));
@@ -560,7 +630,7 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     eprintln!(
         "building Windows template {:?} (profile={}, index={}, {} GiB QCOW2, {} MiB RAM, {} vCPUs{}{}) ...",
         o.name,
-        o.profile.as_str(),
+        profile.as_str(),
         image_index,
         o.disk_gib,
         o.mem_mib,
@@ -643,7 +713,7 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
                 // On the first reboot, detach the Windows install ISO so OVMF boots straight
                 // from the newly installed EFI System Partition on disk 0 while keeping
                 // virtio-win + seed ISOs attached for FirstLogonCommands.
-                cfg.cdroms = vec![o.virtio_win.clone(), work.join("seed.iso")];
+                cfg.cdroms = vec![virtio_win.clone(), work.join("seed.iso")];
                 eprintln!(
                     "  stage {boots} rebooted ({:.0}s); continuing Windows setup ...",
                     started.elapsed().as_secs_f64()
@@ -664,11 +734,11 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     std::fs::rename(&vars_path, &final_vars)?;
     let _ = std::fs::remove_dir_all(&work);
 
-    let meta = json!({
-        "from": o.iso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "windows.iso".into()),
+    let mut meta = json!({
+        "from": iso.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "windows.iso".into()),
         "image": format!("windows-template:{}", o.name),
         "guest_os": "windows",
-        "profile": o.profile.as_str(),
+        "profile": profile.as_str(),
         "disk_format": "qcow2",
         "vtpm": o.vtpm,
         "launch": Launch {
@@ -678,6 +748,12 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
             workdir: String::new(),
         },
     });
+    if let Some(s) = source {
+        meta["from"] = json!(s.id);
+        if let Some(days) = s.eval_days {
+            meta["eval_days"] = json!(days);
+        }
+    }
     write_atomic(
         &tpl_dir.join(format!("{}.json", o.name)),
         meta.to_string().as_bytes(),

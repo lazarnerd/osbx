@@ -657,7 +657,7 @@ pub struct ImportOpts {
     pub force: bool,
 }
 
-/// Locate `virtio-win*.iso`.
+/// Locate `virtio-win*.iso`, downloading it into the cache when the host has none.
 pub fn find_virtio_win(over: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(p) = over {
         return Ok(p.to_path_buf());
@@ -677,10 +677,14 @@ pub fn find_virtio_win(over: Option<&Path>) -> io::Result<PathBuf> {
             }
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "virtio-win.iso not found (pass --virtio-win, set OSBX_VIRTIO_WIN, or place it in $OSBX_HOME/guest)",
-    ))
+    crate::winiso::fetch(crate::winiso::source("virtio-win")?, false).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}\n(or pass --virtio-win, set OSBX_VIRTIO_WIN, or place it in $OSBX_HOME/guest)"
+            ),
+        )
+    })
 }
 
 /// What kind of disk file `p` is: `qcow2`, `raw` or `vhd` (fixed). Refuses formats osbx cannot

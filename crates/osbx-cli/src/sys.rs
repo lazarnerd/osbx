@@ -21,6 +21,39 @@ pub fn is_tty(fd: i32) -> bool {
     }
 }
 
+/// Bytes available to this user on the filesystem holding `dir`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is plain data, valid when zeroed.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated and `st` is a valid pointer for the call's duration.
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &raw mut st) };
+    (rc == 0).then(|| st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Bytes available to this user on the volume holding `dir`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `w` is NUL-terminated, `free` is valid for the call, the other outputs are optional.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            &raw mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// Current size (rows, cols) of the terminal on stdout, if any.
 #[cfg(unix)]
 #[allow(unsafe_code)]

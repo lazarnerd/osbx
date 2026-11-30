@@ -126,6 +126,8 @@ license texts and a provenance note, embed them in the binary, and keep osbx's o
 
 ## 4. ISO sources
 
+Implemented in `crates/osbx-cli/src/winiso.rs`, except the items marked *not yet*.
+
 ### 4.1 Built-in sources
 
 | Source | Edition | Size | Evaluation term |
@@ -135,10 +137,8 @@ license texts and a provenance note, embed them in the binary, and keep osbx's o
 | `win11` | Windows 11 25H2 retail, multi-edition, en-US | 7.74 GB | None (needs a license) |
 
 All three answered a plain request with no session on 2026-11-30 and accept range requests, so
-downloads can resume. The evaluation ISOs are reached through `go.microsoft.com` links, the retail ISO
-through a direct Microsoft CDN URL that dockur/windows also pins. Each osbx release pins the URL, size
-and SHA-256. The Server 2025 hash dockur publishes matches an ISO hashed locally; the two Windows 11
-hashes must be confirmed by a real download before they are pinned.
+downloads can resume. osbx uses Microsoft's direct CDN URLs and pins each URL, size and SHA-256. All
+three hashes were confirmed by hashing a complete file; they also match the ones dockur/windows pins.
 
 **Limits of the retail source.** It is one build in one language, and Microsoft may remove the URL.
 The download page behind it, which offers every language and the newest build, uses a session and
@@ -150,18 +150,19 @@ anti-bot challenge. osbx does not implement that. Other languages and builds go 
   the hash, then rename. A mismatch deletes the file and fails.
 - If Microsoft replaces the file behind a link, the hash check fails. The error says so and suggests
   `--iso` or updating osbx.
-- Free space is checked first, for the ISO plus the disk.
+- Free space is checked before the transfer: the rest of the ISO plus 1 GB. Checking for the VM disk as
+  well: *not yet*.
 - Nothing downloads without the EULA being accepted, interactively or with `--accept-eula`. osbx
   prints the terms link and does not claim to have accepted on the user's behalf.
 - `--iso-url` accepts any HTTPS URL. Without `--iso-sha256` it prints the computed hash and a warning.
 - virtio-win is pinned to a specific version and SHA-256 (0.1.302) from the fedorapeople archive.
-  That host was slow in testing (one timeout), so it uses retries and resume.
+  Upstream publishes no hash for the ISO, so the pin comes from two downloads that agreed.
 
 ### 4.3 Evaluation limits users will hit
 
 Evaluation Server must activate online within 10 days or it starts shutting down, and sandboxes deny
-network access by default. The template metadata records the evaluation source and date, and
-`osbx create` warns near expiry. Activation traffic stays blocked unless the user allows it.
+network access by default. The template metadata records the source and the evaluation days;
+`osbx create` warning near expiry is *not yet* done. Activation traffic stays blocked unless the user allows it.
 
 ## 5. Answer files
 
