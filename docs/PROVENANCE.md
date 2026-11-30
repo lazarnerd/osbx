@@ -45,5 +45,8 @@ user-installed ones below.
   optional OS component enabled via `dism` during template build and dynamically loaded at runtime
   via `LoadLibraryW`/`GetProcAddress` for `backend: projfs` mounts. No third-party driver is
   bundled or redistributed.
-- **EDK2 OVMF firmware (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`):** Loaded at runtime from the host
-  system or `$OSBX_HOME/guest`; licensed under BSD-2-Clause-Patent.
+- **EDK2 OVMF firmware (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`):** Unmodified files from Ubuntu's
+  `ovmf` package, licensed under BSD-2-Clause-Patent (with OpenSSL and other permissively licensed
+  parts). The Flatpak bundles them with the package's copyright file
+  (`/app/share/licenses/ovmf/copyright`); the `.deb` depends on `ovmf`; otherwise they are loaded
+  from the host system, the guest assets or `$OSBX_HOME/guest`.
