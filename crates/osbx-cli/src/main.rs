@@ -8,6 +8,7 @@
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 mod compose;
+mod dockerfile;
 #[cfg(any(target_os = "linux", windows))]
 mod images;
 #[cfg(any(target_os = "linux", windows))]
@@ -21,7 +22,11 @@ mod supervisor;
 #[cfg(any(target_os = "linux", windows))]
 mod sys;
 #[cfg(any(target_os = "linux", windows))]
+mod winbuild;
+#[cfg(any(target_os = "linux", windows))]
 mod windows;
+#[cfg(any(target_os = "linux", windows))]
+mod wintpl;
 
 use clap::{Args, Parser, Subcommand};
 use osbx_policy::{
@@ -290,6 +295,74 @@ enum WindowsCmd {
         /// Maximum minutes to wait for unattended setup
         #[arg(long, default_value_t = 45)]
         timeout_mins: u64,
+    },
+    /// Turn your own Windows VM disk into a template
+    ///
+    /// Requirements: Windows (GPT/UEFI, past OOBE) with `osbx-agent.exe --install-service` run
+    /// once. Virtio drivers, the current agent and WinFsp are installed during import.
+    Import {
+        /// The disk: raw, QCOW2 v3 or fixed VHD (convert VHDX/VMDK with qemu-img first)
+        disk: std::path::PathBuf,
+        /// Template name saved under $OSBX_HOME/templates/<name>
+        #[arg(long)]
+        name: String,
+        /// virtio-win.iso (auto-detected if omitted)
+        #[arg(long)]
+        virtio_win: Option<std::path::PathBuf>,
+        /// osbx-agent.exe to install (auto-detected if omitted)
+        #[arg(long)]
+        agent_exe: Option<std::path::PathBuf>,
+        /// WinFsp MSI to install (auto-detected if omitted; optional)
+        #[arg(long)]
+        winfsp: Option<std::path::PathBuf>,
+        /// Attach a vTPM (Windows 11 installs that require one)
+        #[arg(long)]
+        vtpm: bool,
+        /// Guest RAM in MiB
+        #[arg(long, default_value_t = 4096)]
+        mem: usize,
+        /// vCPUs (1-32)
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=32))]
+        cpus: u8,
+        /// Minutes to wait for each boot
+        #[arg(long, default_value_t = 20)]
+        timeout_mins: u64,
+        /// Keep the disk on emulated SATA (AHCI) instead of switching to virtio-blk
+        #[arg(long)]
+        ahci: bool,
+        /// Replace an existing template of this name
+        #[arg(long)]
+        force: bool,
+    },
+    /// Build a Windows template from a Dockerfile (each step runs in a VM; steps are cached)
+    Build {
+        /// Build context directory
+        #[arg(default_value = ".")]
+        context: std::path::PathBuf,
+        /// Dockerfile (default: <context>/Dockerfile)
+        #[arg(short = 'f', long = "file")]
+        file: Option<std::path::PathBuf>,
+        /// Output template name
+        #[arg(short = 't', long = "tag")]
+        name: String,
+        /// Build argument (KEY=VALUE, repeatable)
+        #[arg(long = "build-arg")]
+        build_arg: Vec<String>,
+        /// Base template replacing the final stage's FROM
+        #[arg(long = "from")]
+        base: Option<String>,
+        /// Destination the build VM may reach in addition to your policy (repeatable)
+        #[arg(long)]
+        allow: Vec<String>,
+        /// Ignore cached steps
+        #[arg(long)]
+        no_cache: bool,
+        /// Guest RAM in MiB
+        #[arg(long, default_value_t = 4096)]
+        mem: usize,
+        /// vCPUs (1-32)
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=32))]
+        cpus: u8,
     },
 }
 
@@ -835,6 +908,72 @@ fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
                 vtpm,
                 product_key,
                 timeout_mins,
+            }))
+        }
+        Cmd::Windows {
+            command:
+                WindowsCmd::Import {
+                    disk,
+                    name,
+                    virtio_win,
+                    agent_exe,
+                    winfsp,
+                    vtpm,
+                    mem,
+                    cpus,
+                    timeout_mins,
+                    ahci,
+                    force,
+                },
+        } => done(wintpl::import(&wintpl::ImportOpts {
+            disk,
+            name,
+            virtio_win,
+            agent_exe,
+            winfsp_msi: winfsp,
+            vtpm,
+            mem_mib: mem,
+            cpus,
+            timeout_mins,
+            ahci,
+            force,
+        })),
+        Cmd::Windows {
+            command:
+                WindowsCmd::Build {
+                    context,
+                    file,
+                    name,
+                    build_arg,
+                    base,
+                    allow,
+                    no_cache,
+                    mem,
+                    cpus,
+                },
+        } => {
+            let mut build_args = std::collections::BTreeMap::new();
+            for a in build_arg {
+                match a.split_once('=') {
+                    Some((k, v)) => build_args.insert(k.to_owned(), v.to_owned()),
+                    // `--build-arg NAME` takes the value from the environment, as in Docker
+                    None => match std::env::var(&a) {
+                        Ok(v) => build_args.insert(a, v),
+                        Err(_) => continue,
+                    },
+                };
+            }
+            done(winbuild::build(&winbuild::BuildOpts {
+                dockerfile: file.unwrap_or_else(|| context.join("Dockerfile")),
+                context,
+                name,
+                build_args,
+                base,
+                allow,
+                no_cache,
+                mem_mib: mem,
+                cpus,
+                ..Default::default()
             }))
         }
         Cmd::Compose {

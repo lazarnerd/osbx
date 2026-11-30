@@ -12,15 +12,18 @@
 //! * `EGRESS_PORT (3128)`: guest `127.0.0.1:3128` -> host policy proxy (no virtual NIC)
 //! * `--install-ca <pem>`: installs the sandbox CA into `LocalMachine\Root` and wires WinHTTP,
 //!   WinINET, `.NET`, and machine proxy environment variables.
+//! * `--install-service [--no-start]` / `--uninstall-service`: register this binary as the
+//!   auto-start `osbx-agent` service (the one step a bring-your-own Windows image needs; see
+//!   [`crate::win_provision`]).
 
 #![allow(unsafe_code)]
 
-use crate::{win_dokany, win_projfs, win_sync};
+use crate::{win_dokany, win_projfs, win_provision, win_sync};
 use osbx_proto::{
     AGENT_PORT, CHUNK, CP_GET, CP_PUT, CpRequest, EGRESS_PORT, ERROR, EXEC, EXIT, ExecRequest,
-    GUEST_PROXY_ADDR, GUEST_WINDOWS_SSH_AGENT_PIPE, MOUNT, MountRequest, OK, POWEROFF, RESIZE,
-    SETUP_CA, SIGNAL, SSH_AGENT_PORT, STDERR, STDIN, STDIN_EOF, STDOUT, TUNNEL_PORT, read_frame,
-    write_frame,
+    GUEST_PROXY_ADDR, GUEST_WINDOWS_SSH_AGENT_PIPE, MOUNT, MountRequest, OK, POWEROFF, RESIZE, RM,
+    RemoveRequest, SETUP_CA, SIGNAL, SSH_AGENT_PORT, STDERR, STDIN, STDIN_EOF, STDOUT, SYNC,
+    TUNNEL_PORT, read_frame, write_frame,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -155,6 +158,24 @@ pub(crate) fn win_err_to_io(ctx: &str, hr: i32) -> io::Error {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--install-service") => {
+            let no_start = args.iter().any(|a| a == "--no-start");
+            if let Err(e) = win_provision::install_service(no_start) {
+                eprintln!("osbx-agent --install-service failed (run it as Administrator): {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--uninstall-service") => {
+            if let Err(e) = win_provision::uninstall_service() {
+                eprintln!("osbx-agent --uninstall-service failed: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("--install-ca") {
         let Some(pem_path) = args.get(1) else {
             eprintln!("usage: osbx-agent --install-ca <ca.pem>");
@@ -304,9 +325,17 @@ fn query_viosock_af() -> Option<u16> {
 
 fn wait_for_viosock() -> u16 {
     *AF_VSOCK_CACHE.get_or_init(|| {
-        for _ in 0..60 {
+        let mut rounds = 60;
+        let mut i = 0;
+        while i < rounds {
+            i += 1;
             if let Some(af) = query_viosock_af() {
                 return af;
+            }
+            // a bring-your-own image without virtio drivers: install them from an attached
+            // virtio-win medium, then keep waiting while Plug and Play starts the device
+            if i % 10 == 0 && win_provision::install_virtio_drivers() {
+                rounds = i + 1200;
             }
             // Fallback probe: try opening a socket with AF_VSOCK = 40 directly.
             // SAFETY: WinSock `socket` call with stream type.
@@ -694,6 +723,27 @@ fn handle_control(mut conn: VsockConn) {
                 }
             }
         }
+        RM => {
+            let res = serde_json::from_slice::<RemoveRequest>(&frame.1)
+                .map_err(|e| io::Error::other(format!("bad rm request: {e}")))
+                .and_then(|r| win_provision::remove_paths(&r));
+            match res {
+                Ok(()) => {
+                    let _ = write_frame(&mut conn, OK, &[]);
+                }
+                Err(e) => {
+                    let _ = write_frame(&mut conn, ERROR, format!("{e}").as_bytes());
+                }
+            }
+        }
+        SYNC => match win_provision::sync_volumes() {
+            Ok(()) => {
+                let _ = write_frame(&mut conn, OK, &[]);
+            }
+            Err(e) => {
+                let _ = write_frame(&mut conn, ERROR, format!("sync failed: {e}").as_bytes());
+            }
+        },
         CP_GET => {
             let req: CpRequest = match serde_json::from_slice(&frame.1) {
                 Ok(r) => r,
@@ -1102,6 +1152,16 @@ fn handle_cp_get(conn: &mut VsockConn, req: &CpRequest) -> io::Result<()> {
     writer.flush()
 }
 
+/// The command line of an exec: `argv` quoted, or with `raw_tail` its last element verbatim.
+fn exec_cmdline(req: &ExecRequest) -> String {
+    match req.argv.split_last() {
+        Some((tail, head)) if req.raw_tail && !head.is_empty() => {
+            format!("{} {tail}", build_cmdline(head))
+        }
+        _ => build_cmdline(&req.argv),
+    }
+}
+
 /// Build a properly escaped Windows command line from `argv`.
 fn build_cmdline(argv: &[String]) -> String {
     let mut out = String::new();
@@ -1147,6 +1207,9 @@ fn build_env_block(overrides: &BTreeMap<String, String>, profile_user: Option<&s
     let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (k, v) in std::env::vars() {
         merged.insert(k.to_ascii_uppercase(), (k, v));
+    }
+    if let Some(p) = crate::win_provision::machine_path() {
+        merged.insert("PATH".to_owned(), ("Path".to_owned(), p));
     }
     if let Some(user) = profile_user {
         let profile = format!(r"C:\Users\{user}");
@@ -1771,7 +1834,7 @@ fn run_exec_piped(conn: VsockConn, req: &ExecRequest) -> io::Result<()> {
     let (out_r, out_w) = create_pipe_pair(false, true)?;
     let (err_r, err_w) = create_pipe_pair(false, true)?;
 
-    let mut cmd = wide(&build_cmdline(&req.argv));
+    let mut cmd = wide(&exec_cmdline(req));
     let mut env = build_env_block(&req.env, ident.profile_user.as_deref());
     let cwd = default_cwd(req, ident.profile_user.as_deref());
 
@@ -1953,7 +2016,7 @@ fn run_exec_conpty(conn: VsockConn, req: &ExecRequest) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut cmd = wide(&build_cmdline(&req.argv));
+    let mut cmd = wide(&exec_cmdline(req));
     let mut env = build_env_block(&req.env, ident.profile_user.as_deref());
     let cwd = default_cwd(req, ident.profile_user.as_deref());
     // SAFETY: `STARTUPINFOEXW` is plain old data.
@@ -2228,7 +2291,7 @@ fn set_reg_sz(root: HKEY, subkey: &str, name: &str, value: &str) -> io::Result<(
     Ok(())
 }
 
-fn set_reg_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> io::Result<()> {
+pub(crate) fn set_reg_dword(root: HKEY, subkey: &str, name: &str, value: u32) -> io::Result<()> {
     let sub = wide(subkey);
     let mut hkey: HKEY = null_mut();
     // SAFETY: opens or creates registry key.

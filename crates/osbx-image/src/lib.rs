@@ -11,6 +11,7 @@
 pub mod layer;
 pub mod native;
 pub mod oci;
+pub mod wcow;
 
 use std::io;
 use std::path::Path;

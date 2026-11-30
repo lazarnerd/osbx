@@ -147,6 +147,7 @@ pub fn build_rootfs_native(
         disks: vec![osbx_vmm::DiskConfig {
             path: out.to_path_buf(),
             read_only: false,
+            ..Default::default()
         }],
         extra_cmdline: String::new(),
         shares: vec![],

@@ -842,6 +842,7 @@ name = "osbx-cli"
 version = "0.0.9"
 dependencies = [
  "clap",
+ "flate2",
  "libc",
  "osbx-compose",
  "osbx-env",

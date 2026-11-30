@@ -313,6 +313,7 @@ fn boots_a_real_root_filesystem_built_from_an_oci_image() {
         disks: vec![osbx_vmm::DiskConfig {
             path: disk.clone(),
             read_only: false,
+            ..Default::default()
         }],
         extra_cmdline: "root=/dev/vda".into(),
         shares: vec![],

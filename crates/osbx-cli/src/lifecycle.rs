@@ -143,8 +143,18 @@ pub fn templates() -> io::Result<()> {
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default();
+        // how Windows templates came to be: imported disk, Dockerfile build, kit layering
+        let kind = if meta["imported"].as_bool() == Some(true) {
+            " [imported]".to_owned()
+        } else if meta["derived"].as_bool() == Some(true) {
+            format!(" [kits on {}]", meta["parent"].as_str().unwrap_or("?"))
+        } else if let Some(p) = meta["parent"].as_str() {
+            format!(" [built on {p}]")
+        } else {
+            String::new()
+        };
         println!(
-            "{n:<24} from {} ({})",
+            "{n:<24} from {} ({}){kind}",
             meta["from"].as_str().unwrap_or("?"),
             meta["image"].as_str().unwrap_or("?")
         );
@@ -303,12 +313,20 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
             format!("sandbox {name:?} already exists"),
         ));
     }
+    // the guest OS decides how kits load (Windows kits are windows/amd64 images)
+    let windows = match o.guest_os {
+        Some(g) => g == GuestOs::Windows,
+        None => o
+            .template
+            .as_deref()
+            .is_some_and(|t| crate::wintpl::Template::load(t).is_ok_and(|t| t.is_windows())),
+    };
     // kits: load and validate, compose, select capabilities against this host
     let supplied_args = crate::kits::SuppliedKitArgs::parse(&o.kit_args)?;
     let mut kits = Vec::with_capacity(o.kits.len());
     let mut used_unscoped = std::collections::BTreeSet::new();
     for k in &o.kits {
-        let (rec, used) = crate::kits::load(k, &supplied_args)?;
+        let (rec, used) = crate::kits::load_for(k, &supplied_args, windows)?;
         used_unscoped.extend(used);
         kits.push(rec);
     }
@@ -322,11 +340,14 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
             granted: vec![],
             skipped: vec![],
             env: BTreeMap::new(),
+            platform: None,
+            recipe: None,
         });
     }
     // an agent image that is itself a workload kit (sbx/claude, ...) is composed as one
     if o.image.is_none()
         && o.template.is_none()
+        && !windows
         && !kits.iter().any(|k| k.kind == "workload")
         && let Some((w, used)) =
             crate::kits::workload_for_image(&image_for(&o.agent), &supplied_args)?
@@ -360,6 +381,14 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
     for k in &kits {
         eprintln!("kit {}", crate::kits::describe(k));
     }
+    // Windows: a workload kit's recipe builds its template, and kit image content is layered
+    // onto the template as a derived template (cached by content)
+    let template = if windows {
+        let t = windows_kit_template(o.template.as_deref(), &kits, mem_mib, cpus)?;
+        Some(t)
+    } else {
+        o.template.clone()
+    };
     // a workload kit is the root filesystem; mixin images are layered on top
     let workload_image = kits
         .iter()
@@ -375,58 +404,60 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
         .filter(|k| k.kind == "mixin")
         .filter_map(|k| k.image.clone())
         .collect();
-    let (image, base, launch, guest_os, template_vars, is_qcow2_tpl, template_vtpm) = match &o
-        .template
-    {
-        Some(t) => {
-            let meta: Value = serde_json::from_slice(
-                &std::fs::read(template_dir().join(format!("{t}.json")))
-                    .map_err(|e| io::Error::new(e.kind(), format!("no template {t:?} ({e})")))?,
-            )
-            .map_err(io::Error::other)?;
-            if !overlays.is_empty() {
-                return Err(io::Error::other(
-                    "--template cannot be combined with kits that add content",
-                ));
+    let mut disk_bus = None;
+    let (image, base, launch, guest_os, template_vars, is_qcow2_tpl, template_vtpm) =
+        match &template {
+            Some(t) => {
+                let meta: Value = serde_json::from_slice(
+                    &std::fs::read(template_dir().join(format!("{t}.json"))).map_err(|e| {
+                        io::Error::new(e.kind(), format!("no template {t:?} ({e})"))
+                    })?,
+                )
+                .map_err(io::Error::other)?;
+                if !overlays.is_empty() && !windows {
+                    return Err(io::Error::other(
+                        "--template cannot be combined with kits that add content",
+                    ));
+                }
+                disk_bus = meta["disk_bus"].as_str().map(str::to_owned);
+                let tpl_os = match meta["guest_os"].as_str() {
+                    Some("windows") => GuestOs::Windows,
+                    _ => GuestOs::Linux,
+                };
+                let guest_os = o.guest_os.unwrap_or(tpl_os);
+                let is_qcow2 = meta["disk_format"].as_str() == Some("qcow2")
+                    || template_dir().join(format!("{t}.qcow2")).exists();
+                let disk = if is_qcow2 {
+                    template_dir().join(format!("{t}.qcow2"))
+                } else {
+                    template_dir().join(format!("{t}.img"))
+                };
+                let vars = template_dir().join(format!("{t}.vars.fd"));
+                let launch: Launch =
+                    serde_json::from_value(meta["launch"].clone()).map_err(io::Error::other)?;
+                let tpl_vtpm = meta["vtpm"].as_bool().unwrap_or(false);
+                (
+                    meta["image"].as_str().unwrap_or(&image).to_owned(),
+                    disk,
+                    launch,
+                    guest_os,
+                    vars.exists().then_some(vars),
+                    is_qcow2,
+                    tpl_vtpm,
+                )
             }
-            let tpl_os = match meta["guest_os"].as_str() {
-                Some("windows") => GuestOs::Windows,
-                _ => GuestOs::Linux,
-            };
-            let guest_os = o.guest_os.unwrap_or(tpl_os);
-            let is_qcow2 = meta["disk_format"].as_str() == Some("qcow2")
-                || template_dir().join(format!("{t}.qcow2")).exists();
-            let disk = if is_qcow2 {
-                template_dir().join(format!("{t}.qcow2"))
-            } else {
-                template_dir().join(format!("{t}.img"))
-            };
-            let vars = template_dir().join(format!("{t}.vars.fd"));
-            let launch: Launch =
-                serde_json::from_value(meta["launch"].clone()).map_err(io::Error::other)?;
-            let tpl_vtpm = meta["vtpm"].as_bool().unwrap_or(false);
-            (
-                meta["image"].as_str().unwrap_or(&image).to_owned(),
-                disk,
-                launch,
-                guest_os,
-                vars.exists().then_some(vars),
-                is_qcow2,
-                tpl_vtpm,
-            )
-        }
-        None => {
-            if o.guest_os == Some(GuestOs::Windows) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Windows sandboxes require --template <name> (build one with `osbx windows build-base`)",
-                ));
+            None => {
+                if o.guest_os == Some(GuestOs::Windows) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Windows sandboxes require --template <name> (build one with `osbx windows build-base`)",
+                    ));
+                }
+                let base = base_rootfs(&image, &overlays)?;
+                let launch = crate::images::launch_of(&image)?;
+                (image, base, launch, GuestOs::Linux, None, false, false)
             }
-            let base = base_rootfs(&image, &overlays)?;
-            let launch = crate::images::launch_of(&image)?;
-            (image, base, launch, GuestOs::Linux, None, false, false)
-        }
-    };
+        };
     let dir = sandbox_dir(&name);
     std::fs::create_dir_all(&dir)?;
     if is_qcow2_tpl {
@@ -499,6 +530,7 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
         extra_shares: o.extra_shares.clone(),
         firewall: o.firewall.clone(),
         vtpm: o.vtpm || template_vtpm,
+        disk_bus,
         allowed_secrets: o.allowed_secrets.clone(),
         spec_hash: o.spec_hash.clone(),
         launch,
@@ -507,6 +539,125 @@ pub fn create(o: &CreateOpts) -> io::Result<String> {
             .map_or(0, |d| d.as_secs()),
     }
     .save()?;
+    Ok(name)
+}
+
+/// The template a Windows sandbox boots: `--template` (or the template a workload kit's
+/// Dockerfile recipe builds), with the content of kit images layered on as a derived template.
+fn windows_kit_template(
+    template: Option<&str>,
+    kits: &[crate::kits::KitRecord],
+    mem_mib: usize,
+    cpus: u8,
+) -> io::Result<String> {
+    let workload = kits.iter().find(|k| k.kind == "workload");
+    let mut base = match workload.and_then(|k| k.recipe.as_deref()) {
+        Some(recipe) => {
+            let k = workload.unwrap();
+            build_kit_recipe(k, Path::new(recipe), template, kits, mem_mib, cpus)?
+        }
+        None => template.map(str::to_owned).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows sandboxes require --template <name> (build one with `osbx windows build-base`, import your own with `osbx windows import`) or a Windows workload kit with a Dockerfile recipe",
+            )
+        })?,
+    };
+    // content: the workload kit's image first, then mixins, in kit order
+    let mut images: Vec<String> = Vec::new();
+    for k in kits.iter().filter(|k| k.kind == "workload") {
+        images.extend(k.image.clone());
+    }
+    for k in kits.iter().filter(|k| k.kind == "mixin") {
+        images.extend(k.image.clone());
+    }
+    if !images.is_empty() {
+        base = crate::wintpl::with_kit_layers(&base, &images)?;
+    }
+    Ok(base)
+}
+
+/// Build (or reuse) the template of a Windows workload kit's Dockerfile recipe. The template is
+/// named after the recipe's content, so an unchanged recipe is reused without booting.
+fn build_kit_recipe(
+    kit: &crate::kits::KitRecord,
+    dockerfile: &Path,
+    base: Option<&str>,
+    kits: &[crate::kits::KitRecord],
+    mem_mib: usize,
+    cpus: u8,
+) -> io::Result<String> {
+    // local kits build in their directory (also for an inline `build:` recipe); image kits in
+    // their extracted `recipe/` directory
+    let context = match std::fs::canonicalize(&kit.source) {
+        Ok(d) if d.is_dir() => d,
+        _ => dockerfile.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    };
+    // a cheap fingerprint of the build context: paths, sizes and modification times
+    let mut fp = vec![kit.source.clone(), base.unwrap_or("").to_owned()];
+    fp.push(std::fs::read_to_string(dockerfile)?);
+    let mut stack = vec![context.clone()];
+    while let Some(d) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&d)?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                fp.push(format!("{}:{}:{mtime}", e.path().display(), m.len()));
+            }
+        }
+    }
+    if let Some(b) = base {
+        fp.push(crate::wintpl::Template::load(b)?.stamp()?);
+    }
+    let refs: Vec<&str> = fp.iter().map(String::as_str).collect();
+    let key = crate::wintpl::digest(&refs);
+    let name = format!("kit-{}-{key}", kit.handle);
+    if crate::wintpl::Template::exists(&name) {
+        eprintln!("kit {}: template {name} is up to date", kit.handle);
+        return Ok(name);
+    }
+    // the build may reach what the kit's network policy allows at install time
+    let mut rules = Vec::new();
+    for r in crate::kits::network_rules(kits) {
+        if r.phase == "install" || r.phase == "runtime" {
+            let action = if r.allow {
+                osbx_policy::Action::Allow
+            } else {
+                osbx_policy::Action::Deny
+            };
+            let mut rule =
+                osbx_policy::Rule::new(action, &r.dest, osbx_policy::Origin::Kit(r.kit.clone()))
+                    .map_err(|e| io::Error::other(format!("kit {}: {}: {e}", r.kit, r.dest)))?;
+            rule.http = r.http;
+            rules.push(rule);
+        }
+    }
+    eprintln!(
+        "kit {}: building its Windows template from {}",
+        kit.handle,
+        dockerfile.display()
+    );
+    let mut meta = serde_json::Map::new();
+    meta.insert("kit".into(), Value::String(kit.source.clone()));
+    crate::winbuild::build(&crate::winbuild::BuildOpts {
+        dockerfile: dockerfile.to_path_buf(),
+        context,
+        name: name.clone(),
+        base: base.map(str::to_owned),
+        rules,
+        mem_mib: mem_mib.max(4096),
+        cpus,
+        meta,
+        ..Default::default()
+    })?;
     Ok(name)
 }
 
@@ -1534,7 +1685,15 @@ fn collect_compose_images(selected: &[(&str, &osbx_spec::SandboxSpec)]) -> Vec<S
         }
     };
     for (_, spec) in selected {
-        if spec.template.is_some() {
+        if let Some(t) = &spec.template {
+            // kits of Windows-template sandboxes are windows/amd64 images
+            if crate::wintpl::Template::load(t).is_ok_and(|t| t.is_windows()) {
+                for k in &spec.kits {
+                    if k.kind == osbx_spec::KitSourceKind::Oci {
+                        push_unique(format!("{WINDOWS_IMAGE_PREFIX}{}", k.source));
+                    }
+                }
+            }
             continue;
         }
         if let Some(img) = &spec.image {
@@ -1554,6 +1713,16 @@ fn collect_compose_images(selected: &[(&str, &osbx_spec::SandboxSpec)]) -> Vec<S
     out
 }
 
+/// Marks a collected image as the windows/amd64 variant.
+const WINDOWS_IMAGE_PREFIX: &str = "windows:";
+
+fn pull_collected(img: &str) -> io::Result<crate::images::PullOutcome> {
+    match img.strip_prefix(WINDOWS_IMAGE_PREFIX) {
+        Some(i) => crate::images::pull_windows(i),
+        None => crate::images::pull(img),
+    }
+}
+
 /// Apply `spec.pull_policy` (`always`, `never`, or default `missing`) before creating a sandbox.
 fn apply_pull_policy(spec: &osbx_spec::SandboxSpec) -> io::Result<()> {
     match spec.pull_policy.unwrap_or(osbx_spec::PullPolicy::Missing) {
@@ -1561,7 +1730,7 @@ fn apply_pull_policy(spec: &osbx_spec::SandboxSpec) -> io::Result<()> {
         osbx_spec::PullPolicy::Always => {
             for img in collect_compose_images(&[("", spec)]) {
                 eprintln!("pulling {img} ...");
-                let out = crate::images::pull(&img)?;
+                let out = pull_collected(&img)?;
                 if out.updated() {
                     eprintln!(
                         "  updated {img} ({} -> {})",
@@ -1574,7 +1743,7 @@ fn apply_pull_policy(spec: &osbx_spec::SandboxSpec) -> io::Result<()> {
         }
         osbx_spec::PullPolicy::Never => {
             for img in collect_compose_images(&[("", spec)]) {
-                if !crate::images::is_cached(&img) {
+                if !img.starts_with(WINDOWS_IMAGE_PREFIX) && !crate::images::is_cached(&img) {
                     return Err(io::Error::other(format!(
                         "image {img:?} is not cached locally and pull_policy is \"never\"; run `osbx compose pull` first"
                     )));
@@ -1606,7 +1775,7 @@ pub fn compose_pull(
     let mut any_updated = false;
     for img in &images {
         eprintln!("pulling {img} ...");
-        match crate::images::pull(img) {
+        match pull_collected(img) {
             Ok(out) => {
                 if out.old_id.is_none() {
                     println!("pulled {img} ({})", out.new_id);
@@ -1753,6 +1922,7 @@ mod tests {
             extra_shares: vec![],
             firewall: None,
             vtpm: false,
+            disk_bus: None,
             allowed_secrets: None,
             spec_hash: None,
         };

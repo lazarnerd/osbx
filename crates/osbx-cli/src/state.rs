@@ -248,6 +248,10 @@ pub struct Record {
     /// Attach an emulated CRB vTPM 2.0 device (`0xFED4_0000`, Windows UEFI guests).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vtpm: bool,
+    /// Bus of the root disk when not virtio-blk (`"ahci"`: templates imported without working
+    /// virtio storage drivers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bus: Option<String>,
     /// Optional explicit allowlist of granted credentials/subscriptions (e.g.
     /// `["anthropic:personal", "anthropic:work", "openai"]`). When `Some`, the host proxy
     /// injects/saves only credentials matching this allowlist.

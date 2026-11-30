@@ -401,10 +401,22 @@ therefore supports two user-driven paths producing cached base templates under
    - Boots inside `osbx-vmm` (headless with optional VNC progress view), waits for Windows Setup +
      `SetupComplete.cmd` to install drivers/agent and shut down cleanly via ACPI S5, then seals the
      resulting disk + `OVMF_VARS_4M.fd` as an immutable base template (e.g. `win-server-2025-core`).
-2. **Direct Pre-built Image Import (`osbx windows import <image.vhdx|raw|qcow2> --name <template>`):**
-   - Converts/registers an existing Windows VM disk (e.g., from Azure/Microsoft Dev VMs or corporate
-     golden images) and injects `virtio-win` drivers + `osbx-agent.exe` (via offline registry/file
-     injection or a first-boot provisioning pass).
+2. **Bring your own disk (`osbx windows import <disk> --name <template>`, implemented):**
+   - The disk needs exactly two things: **Windows** (GPT/UEFI, past OOBE) and **`osbx-agent.exe`
+     registered to start at boot** (`osbx-agent.exe --install-service`, run once as an
+     administrator; use the agent of the osbx version you import with). No virtio drivers, no
+     WinFsp, no other preparation. Accepted formats: raw, QCOW2 v3 (backing chains are flattened),
+     fixed VHD; VHDX, dynamic VHD and VMDK are refused with a `qemu-img convert` hint.
+   - Boot 1 attaches the disk as **SATA (emulated AHCI)**, which every Windows boots from with its
+     inbox `storahci` driver (`--install-service` makes it boot-start), plus `virtio-win.iso` and a
+     small scratch virtio-blk disk, with egress denied. The agent installs `viostor`, `viosock` and
+     `viofs` itself from the medium (`DiInstallDriverW`, matching the guest's build number and
+     edition) and connects over vsock once `viosock` binds.
+   - The host then installs the current agent (`--install-service --no-start`), WinFsp when found,
+     and the power/NLA/ProjFS settings `build-base` templates have, and shuts the guest down.
+   - Boot 2 verifies the disk boots over **virtio-blk**; if it does not, the template keeps the
+     disk on AHCI (`"disk_bus": "ahci"` in its metadata, also forced with `--ahci`) and sandboxes
+     created from it use AHCI too.
 3. **Copy-on-Write (CoW) Disk Overlays (v1 Requirement):**
    - Copying a 20–30 GB Windows disk with `disk::copy_sparse` on every `osbx create` is too slow and
      wastes tens of GBs per sandbox.
@@ -430,7 +442,7 @@ therefore supports two user-driven paths producing cached base templates under
 
 - **CLI (v1):**
   - `osbx windows build-base --iso <PATH>|--eval <PRESET> --name <TEMPLATE>`
-  - `osbx windows import <VHDX|RAW|QCOW2> --name <TEMPLATE>`
+  - `osbx windows import <RAW|QCOW2|VHD> --name <TEMPLATE>` (§5.6), `osbx windows build` (§5.8)
   - `osbx create --os windows --template <TEMPLATE> [--gui] [--vtpm] [-w DIR | --clone] [AGENT]`
   - `osbx run`, `osbx start/stop/rm/ls`, `osbx exec [-u Administrator] [--gui]`, `osbx cp`,
     `osbx ports` (including `--publish 3389:3389` for RDP), `osbx policy`, `osbx secret`, `osbx save`
@@ -446,6 +458,73 @@ therefore supports two user-driven paths producing cached base templates under
     `lifecycle@1` (PowerShell install/startup hooks + files).
   - `kvm@1` equivalent on Windows (Phase 2): nested Hyper-V / WSL2 / Windows Containers capability
     (e.g., `hyperv@1`), gated with explicit preflight probe just like `kvm@1`.
+
+### 5.8 Windows Kits & Dockerfile-Built Templates (implemented)
+
+Windows container images cannot boot as VMs, so Windows kits are not "WCOW images to run". osbx
+uses OCI images only to **carry files** and Dockerfiles only to **describe provisioning**; both end
+up as QCOW2 layers on a Windows template.
+
+**Mixin (and workload) kit images** are `windows/amd64` OCI images. Their descriptor is staged at
+`ProgramData/sandbox/kit/<name>/kit.yaml` (`C:\ProgramData\sandbox\kit\...` in the guest). Layer
+paths are relative to `C:\`, either in WCOW layout (`Files/...`; `Hives/` registry deltas are reported
+and skipped, `UtilityVM/` is ignored) or plain (`Program Files/...`, what a `FROM scratch` + `COPY`
+build for `--platform windows/amd64` produces on a Linux host). OCI whiteouts apply. The images are
+pulled by osbx's own registry client (a Linux Docker daemon cannot pull them).
+
+```dockerfile
+# docker buildx build --platform windows/amd64 -t registry/kits/tool:win --push .
+FROM scratch
+COPY ["tool/", "/Program Files/tool/"]
+COPY tool.yaml /ProgramData/sandbox/kit/tool/kit.yaml
+```
+
+`osbx create --template <base> --kit registry/kits/tool:win` layers the content of all kit images
+(workload first, then mixins) onto the template in a build VM and caches the result as the derived
+template `<base>--kits-<digest>` (keyed by the base template and the image digests): the first
+create pays one boot, later ones are instant CoW overlays like any template sandbox.
+`osbx compose pull` fetches the `windows/amd64` variant for sandboxes on Windows templates.
+
+`lifecycle@1` works as on Linux: install hooks once, startup hooks every boot, `files:` written at
+every start (`/x/y` paths are on `C:`). String commands of Windows kits run through
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command`; a hook's `shell:`
+picks `powershell`, `pwsh`, `cmd`, `sh` or `bash` instead. Hooks without `user:` run as `SYSTEM`
+(root's counterpart; plain `osbx exec` runs as the unprivileged sandbox user). The agent reads the
+machine `Path` from the registry for every command, so a hook (or installer) that extends it takes
+effect without a reboot.
+
+**Windows workload kits** may carry a Dockerfile recipe: `dockerfile: <file>` or an inline `build:`
+in a local kit (`<handle>.dockerfile` is picked up too), or `ProgramData/sandbox/kit/<name>/recipe/`
+(with `Dockerfile`) inside an image kit. osbx builds the recipe with `osbx windows build` (below)
+into the template `kit-<handle>-<digest>`, reused while the recipe and its context are unchanged;
+`--template` replaces the recipe's `FROM`. The kit's network-policy rules apply to the build.
+
+**`osbx windows build [-f Dockerfile] -t NAME [--from BASE] [--build-arg K=V] [--allow DEST]
+[--no-cache] [CONTEXT]`** reads a Dockerfile as a VM recipe. The final stage's `FROM` names a
+Windows template (`--from` replaces it, e.g. with your imported base); its steps run in one boot
+of a VM made from it:
+
+| instruction | in the VM |
+|---|---|
+| `RUN` | runs through `SHELL` (default `cmd /S /C`; shell-form text is appended verbatim, as Docker does), as `USER` (default `Administrator`), in `WORKDIR`, with `ARG`s and `ENV` |
+| `COPY`, `ADD` | from the context (honoring `.dockerignore`), `--from=<stage>` or `--from=<image>`; `ADD` extracts local tars, URLs are refused |
+| `WORKDIR` | created; the working directory of later steps and of `osbx run` |
+| `ENV`, `ARG` | `${PATH}` and other machine variables expand from the base template's environment |
+| `USER`, `ENTRYPOINT`, `CMD` | how sandboxes start their agent (`launch` in the template metadata) |
+| `LABEL`, `EXPOSE` | recorded |
+
+Earlier stages are ordinary Linux stages built with Docker (`docker build --target`), useful to
+download or compile on the host side and `COPY --from` the result. `VOLUME`, `ONBUILD`,
+`HEALTHCHECK` and `RUN --mount` are refused. Egress follows your policy plus `--allow`; blocked
+destinations are named when a step fails. The build VM never trusts an interception CA.
+
+*Cache*: after every filesystem step the guest flushes its volumes (agent `SYNC`) and the host
+stacks a fresh QCOW2 layer on the running disk (`LiveDisk::rotate`), so each step leaves a frozen
+layer in `$OSBX_HOME/build-cache/` keyed like Docker's cache (parent key, expanded instruction,
+copied content). A rebuild re-runs only from the first changed step, booting from the last cached
+layer. The finished chain and a clean shutdown are committed into one overlay on the base
+(`templates/<name>.qcow2`). An unchanged rebuild leaves the template untouched; replacing a
+template that sandboxes or other templates are layered on is refused (they would corrupt).
 
 ---
 

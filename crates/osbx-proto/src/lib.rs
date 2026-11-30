@@ -58,6 +58,12 @@ pub const MOUNT: u8 = 0x08;
 pub const CP_PUT: u8 = 0x09;
 /// Host -> agent: stream a guest path as a tar archive (payload: JSON [`CpRequest`]; replies with `STDOUT` frames + `OK`).
 pub const CP_GET: u8 = 0x0A;
+/// Host -> agent: delete guest paths, files or whole trees (payload: JSON [`RemoveRequest`];
+/// replies `OK` or `ERROR`). Missing paths are not an error.
+pub const RM: u8 = 0x0B;
+/// Host -> agent: flush every fixed volume's file system to its disk (replies `OK` or `ERROR`),
+/// so the host can snapshot the disk consistently while the guest keeps running.
+pub const SYNC: u8 = 0x0C;
 /// Agent -> host: command stdout bytes.
 pub const STDOUT: u8 = 0x10;
 /// Agent -> host: command stderr bytes.
@@ -104,6 +110,11 @@ pub struct ExecRequest {
     /// Launch in the interactive desktop session (`winsta0\default`, Windows guests only).
     #[serde(default)]
     pub gui: bool,
+    /// Windows guests: append the last `argv` element to the command line verbatim instead of
+    /// quoting it (how Docker runs a shell-form `RUN` through `cmd /S /C`, whose quoting rules
+    /// differ from the C runtime's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_tail: bool,
 }
 
 /// Request sent in a [`MOUNT`] control frame asking the guest agent to mount one host share.
@@ -133,6 +144,16 @@ pub struct CpRequest {
     /// Optional new leaf name when copying a single item under a different name (`CP_PUT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<String>,
+}
+
+/// Request sent in an [`RM`] control frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveRequest {
+    /// Absolute guest paths to delete (directories recursively).
+    pub paths: Vec<String>,
+    /// For each listed directory, delete only its contents and keep the directory itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contents_only: bool,
 }
 
 /// Metadata for a single file or directory exposed over [`FILE_SYNC_PORT`].

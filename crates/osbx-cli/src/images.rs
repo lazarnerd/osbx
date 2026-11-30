@@ -362,6 +362,196 @@ pub fn build_base(
     .map_err(|e| io::Error::other(e.to_string()))
 }
 
+// ---- windows/amd64 images (kit content for Windows templates) --------------------------------
+//
+// Always through osbx's own registry client: a Linux Docker daemon cannot pull Windows images,
+// and nothing here needs Docker.
+
+fn resolved_windows(image: &str) -> io::Result<Image> {
+    use osbx_image::oci::Platform;
+    let key = format!("{image}@windows/amd64");
+    let cache = resolved_cache();
+    if let Some(i) = cache.lock().unwrap().get(&key) {
+        return Ok(i.clone());
+    }
+    if !client().has_ref_for(image, Platform::WindowsAmd64) {
+        eprintln!("pulling {image} (windows/amd64) ...");
+    }
+    let i = client()
+        .resolve_for(image, false, Platform::WindowsAmd64)
+        .map_err(|e| io::Error::new(e.kind(), format!("{image}: {e}")))?;
+    cache.lock().unwrap().insert(key, i.clone());
+    Ok(i)
+}
+
+/// Force-refresh a windows/amd64 image reference (manifest and layers).
+pub fn pull_windows(image: &str) -> io::Result<PullOutcome> {
+    use osbx_image::oci::Platform;
+    let old_id = client()
+        .has_ref_for(image, Platform::WindowsAmd64)
+        .then(|| {
+            client()
+                .resolve_for(image, false, Platform::WindowsAmd64)
+                .ok()
+                .map(|i| i.short_id())
+        })
+        .flatten();
+    let img = client()
+        .resolve_for(image, true, Platform::WindowsAmd64)
+        .map_err(|e| io::Error::new(e.kind(), format!("{image}: {e}")))?;
+    for layer in &img.layers {
+        client().layer_path(&img, layer)?;
+    }
+    let new_id = img.short_id();
+    resolved_cache()
+        .lock()
+        .unwrap()
+        .insert(format!("{image}@windows/amd64"), img);
+    Ok(PullOutcome { old_id, new_id })
+}
+
+/// Content digest of a windows/amd64 image (its config digest), for cache keys.
+pub fn windows_image_digest(image: &str) -> io::Result<String> {
+    Ok(resolved_windows(image)?.config_digest)
+}
+
+/// The kit descriptor a windows/amd64 kit image stages at `ProgramData/sandbox/kit/<n>/kit.yaml`
+/// (under `Files/` in WCOW layout; `usr/share/sandbox/kit/` is accepted too).
+pub fn windows_staged_descriptor(image: &str) -> io::Result<Option<String>> {
+    let img = resolved_windows(image)?;
+    Ok(client()
+        .find_file(&img, |p| {
+            osbx_image::wcow::guest_rel(p).is_some_and(|r| {
+                let l = r.to_ascii_lowercase();
+                (l.starts_with("programdata/sandbox/kit/")
+                    || l.starts_with("usr/share/sandbox/kit/"))
+                    && l.ends_with("/kit.yaml")
+                    && l.matches('/').count() == 4
+            })
+        })?
+        .map(|(_, d)| String::from_utf8_lossy(&d).into_owned()))
+}
+
+/// A windows/amd64 image's configured environment (`Env`), for `${{ kit.env.* }}`.
+pub fn windows_image_env(image: &str) -> io::Result<BTreeMap<String, String>> {
+    Ok(resolved_windows(image)?
+        .config
+        .env
+        .iter()
+        .filter_map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        })
+        .collect())
+}
+
+/// A windows/amd64 image's layers, bottom first: `(blob path, media type, digest)` (fetched).
+pub fn windows_layers(image: &str) -> io::Result<Vec<(std::path::PathBuf, String, String)>> {
+    let img = resolved_windows(image)?;
+    img.layers
+        .iter()
+        .map(|l| {
+            Ok((
+                client().layer_path(&img, l)?,
+                l.media_type.clone(),
+                l.digest.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// Extract the merged contents of `prefix` (a directory, relative to the image root, `/`
+/// separated, case-insensitive) of `image` into `dest`, honoring whiteouts. `windows` picks the
+/// windows/amd64 variant (paths mapped like [`osbx_image::wcow::member`]).
+pub fn extract_tree(image: &str, windows: bool, prefix: &str, dest: &Path) -> io::Result<usize> {
+    let img = if windows {
+        resolved_windows(image)?
+    } else {
+        resolved(image)?
+    };
+    let prefix = prefix.trim_matches('/').to_ascii_lowercase();
+    let under = |rel: &str| -> Option<String> {
+        let l = rel.to_ascii_lowercase();
+        if prefix.is_empty() {
+            return Some(rel.to_owned());
+        }
+        if l == prefix {
+            return Some(String::new());
+        }
+        l.strip_prefix(&format!("{prefix}/"))
+            .map(|_| rel[prefix.len() + 1..].to_owned())
+    };
+    std::fs::create_dir_all(dest)?;
+    let mut files = 0;
+    for layer in &img.layers {
+        let blob = client().layer_path(&img, layer)?;
+        let mut ar = tar::Archive::new(osbx_image::layer::open(&blob, &layer.media_type)?);
+        for e in ar.entries()? {
+            let mut e = e?;
+            let raw = e.path()?.to_string_lossy().into_owned();
+            let rel = if windows {
+                match osbx_image::wcow::guest_rel(&raw) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            } else {
+                raw.trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches('/')
+                    .to_owned()
+            };
+            if rel.split('/').any(|c| c == ".." || c.is_empty()) {
+                continue;
+            }
+            let Some(sub) = under(&rel) else { continue };
+            let (dir, name) = sub.rsplit_once('/').unwrap_or(("", sub.as_str()));
+            if let Some(h) = name.strip_prefix(".wh.") {
+                let base = if dir.is_empty() {
+                    dest.to_path_buf()
+                } else {
+                    dest.join(dir)
+                };
+                if h == ".wh..opq" {
+                    if base.is_dir() {
+                        for c in std::fs::read_dir(&base)?.flatten() {
+                            let p = c.path();
+                            let _ = if p.is_dir() {
+                                std::fs::remove_dir_all(&p)
+                            } else {
+                                std::fs::remove_file(&p)
+                            };
+                        }
+                    }
+                } else {
+                    let p = base.join(h);
+                    let _ = if p.is_dir() {
+                        std::fs::remove_dir_all(&p)
+                    } else {
+                        std::fs::remove_file(&p)
+                    };
+                }
+                continue;
+            }
+            if sub.is_empty() {
+                continue;
+            }
+            let target = dest.join(&sub);
+            let ty = e.header().entry_type();
+            if ty.is_dir() {
+                std::fs::create_dir_all(&target)?;
+            } else if ty.is_file() {
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let mut f = std::fs::File::create(&target)?;
+                io::copy(&mut e, &mut f)?;
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

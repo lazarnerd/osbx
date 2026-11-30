@@ -721,10 +721,17 @@ impl UefiVm {
             Ok(())
         };
 
+        let mut ahci_disks = Vec::new();
         for disk in &cfg.disks {
-            let blk = Block::open(&disk.path, disk.read_only)
+            let backend = disk
+                .open_backend()
                 .map_err(|e| BootError(format!("open disk {}: {e}", disk.path.display())))?;
-            attach_virtio(Box::new(blk))?;
+            match disk.bus {
+                crate::DiskBus::Virtio => {
+                    attach_virtio(Box::new(Block::from_backend(backend, disk.read_only)))?
+                }
+                crate::DiskBus::Ahci => ahci_disks.push(backend),
+            }
         }
         for share in &cfg.shares {
             let fs = Fs::new(&share.tag, &share.host_dir, share.read_only)
@@ -737,14 +744,15 @@ impl UefiVm {
             attach_virtio(Box::new(dev))?;
             vsock_host = Some(host);
         }
-        if !cfg.cdroms.is_empty() {
-            // Attach CD-ROMs on ICH9 AHCI (`00:1f.2`, `8086:2922`) so both OVMF and Windows WinPE
-            // (`storahci.sys`) discover them using inbox drivers.
+        if !cfg.cdroms.is_empty() || !ahci_disks.is_empty() {
+            // Attach SATA disks + CD-ROMs on ICH9 AHCI (`00:1f.2`, `8086:2922`) so both OVMF and
+            // Windows (`storahci.sys`) discover them using inbox drivers.
             let ahci_bar5 = pci
                 .alloc_mmio32(AHCI_BAR5_SIZE)
                 .ok_or_else(|| BootError("out of PCI MMIO32 for AHCI BAR5".into()))?;
             let ahci_gsi = 16 + ((31 - 1) % 4);
-            let ahci = AhciController::open(
+            let ahci = AhciController::with_disks(
+                ahci_disks,
                 &cfg.cdroms,
                 mem.clone(),
                 ahci_bar5,
@@ -752,7 +760,7 @@ impl UefiVm {
                 machine.make_irq(ahci_gsi)?,
                 msi_router.clone(),
             )
-            .map_err(|e| BootError(format!("open AHCI cdroms: {e}")))?;
+            .map_err(|e| BootError(format!("open AHCI controller: {e}")))?;
             pci.add_device(0x1f, 2, Arc::new(Mutex::new(ahci)));
         }
 

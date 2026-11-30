@@ -630,7 +630,14 @@ pub fn supervise(name: &str) -> io::Result<()> {
                 name: name.to_owned(),
                 firmware_code: fw_code,
                 firmware_vars: fw_vars,
-                disks: vec![osbx_vmm_disk(root_disk)],
+                disks: vec![osbx_sandbox::DiskConfig {
+                    bus: if rec.disk_bus.as_deref() == Some("ahci") {
+                        osbx_vmm::DiskBus::Ahci
+                    } else {
+                        osbx_vmm::DiskBus::Virtio
+                    },
+                    ..osbx_vmm_disk(root_disk)
+                }],
                 cdroms: vec![],
                 shares: win_shares,
                 file_sync_shares,
@@ -725,6 +732,7 @@ fn osbx_vmm_disk(path: std::path::PathBuf) -> osbx_sandbox::DiskConfig {
     osbx_sandbox::DiskConfig {
         path,
         read_only: false,
+        ..Default::default()
     }
 }
 
@@ -1197,7 +1205,11 @@ fn run_kit_lifecycle(
             .filter_map(|n| sb.default_env().get(n).map(|v| (n.clone(), v.clone())))
             .collect()
     };
-    for f in &files {
+    let windows = rec.guest_os == GuestOs::Windows;
+    for f in files.iter().filter(|_| windows) {
+        write_windows_kit_file(sb, f)?;
+    }
+    for f in files.iter().filter(|_| !windows) {
         let mode = f.mode.clone().unwrap_or_else(|| "0644".into());
         let guard = if f.overwrite {
             String::new()
@@ -1228,7 +1240,7 @@ fn run_kit_lifecycle(
         let result = install.iter().try_for_each(|h| {
             // install hooks see only the variables they declare (deny by default), not the proxy settings
             let mut env = env_for(&h.env);
-            if install_ssh {
+            if install_ssh && !windows {
                 env.insert(
                     "SSH_AUTH_SOCK".into(),
                     osbx_proto::GUEST_SSH_AUTH_SOCK.into(),
@@ -1248,7 +1260,7 @@ fn run_kit_lifecycle(
             let req = ExecRequest {
                 argv: h.argv.clone(),
                 env,
-                user: h.user.clone(),
+                user: hook_user(h, windows),
                 ..Default::default()
             };
             let o = sb.exec_request(req, None)?;
@@ -1267,14 +1279,14 @@ fn run_kit_lifecycle(
         std::fs::write(&marker, b"")?;
     }
     // dockerd@1: the engine is up before startup hooks run
-    if wants_docker(rec) {
+    if !windows && wants_docker(rec) {
         start_docker(sb, rec)?;
     }
     for h in startup {
         let req = ExecRequest {
             argv: h.argv.clone(),
             env: env_for(&h.env),
-            user: h.user.clone(),
+            user: hook_user(&h, windows),
             ..Default::default()
         };
         if h.background {
@@ -1299,6 +1311,49 @@ fn run_kit_lifecycle(
         }
     }
     Ok(())
+}
+
+/// The account a hook runs as: its `user:`, else root's equivalent (`SYSTEM` on Windows, where
+/// the exec default is the unprivileged sandbox user).
+fn hook_user(h: &crate::kits::Hook, windows: bool) -> Option<String> {
+    h.user
+        .clone()
+        .or_else(|| windows.then(|| "SYSTEM".to_owned()))
+}
+
+/// A lifecycle@1 file in a Windows guest: `/x/y` paths are on `C:`; written through the
+/// agent's tar extraction (no shell), skipped when it exists and `overwrite: false`.
+fn write_windows_kit_file(sb: &Sandbox, f: &crate::kits::KitFile) -> io::Result<()> {
+    let path = crate::winbuild::win_path(&f.path, "C:\\");
+    let (dir, leaf) = path
+        .rsplit_once('\\')
+        .filter(|(_, l)| !l.is_empty())
+        .ok_or_else(|| io::Error::other(format!("kit file {}: not a file path", f.path)))?;
+    let dir = if dir.ends_with(':') {
+        format!("{dir}\\")
+    } else {
+        dir.to_owned()
+    };
+    if !f.overwrite
+        && crate::wintpl::powershell(
+            sb,
+            &format!(
+                "if (Test-Path -LiteralPath {}) {{ exit 0 }} else {{ exit 1 }}",
+                crate::wintpl::ps_quote(&path)
+            ),
+        )? == 0
+    {
+        return Ok(());
+    }
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(f.content.len() as u64);
+    h.set_mode(0o644);
+    h.set_entry_type(tar::EntryType::Regular);
+    b.append_data(&mut h, leaf, f.content.as_bytes())?;
+    let data = b.into_inner()?;
+    crate::wintpl::put_tar_compat(sb, &dir, data)
+        .map_err(|e| io::Error::new(e.kind(), format!("kit file {path}: {e}")))
 }
 
 fn handle(mut conn: UnixStream, st: &State, sock: &std::path::Path, dir: &std::path::Path) {

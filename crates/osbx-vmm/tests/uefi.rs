@@ -225,6 +225,7 @@ fn ovmf_reads_virtio_pci_qcow2_disk_and_virtio_scsi_iso() {
     cfg.disks = vec![DiskConfig {
         path: overlay,
         read_only: false,
+        ..Default::default()
     }];
     cfg.cdroms = vec![iso_path];
     cfg.timeout = Some(Duration::from_secs(30));

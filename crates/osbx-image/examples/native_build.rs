@@ -69,6 +69,7 @@ fn main() {
         disks: vec![osbx_vmm::DiskConfig {
             path: out,
             read_only: false,
+            ..Default::default()
         }],
         extra_cmdline: "root=/dev/vda".into(),
         shares: vec![],
