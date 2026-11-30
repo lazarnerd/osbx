@@ -72,6 +72,15 @@ impl BlockBackend for RawDisk {
     }
 }
 
+/// Open `path` as a block backend, auto-detecting QCOW2 v3 vs. flat raw.
+pub fn open_backend(path: &Path, read_only: bool) -> io::Result<Box<dyn BlockBackend>> {
+    Ok(if crate::qcow2::is_qcow2(path)? {
+        Box::new(crate::qcow2::Qcow2Disk::open(path, read_only)?)
+    } else {
+        Box::new(RawDisk::open(path, read_only)?)
+    })
+}
+
 /// A virtio-blk device backed by a [`BlockBackend`].
 pub struct Block {
     backend: Box<dyn BlockBackend>,
@@ -84,12 +93,10 @@ impl Block {
     /// Open `path` (auto-detecting QCOW2 v3 vs. flat raw image); the guest sees `floor(size / 512)`
     /// sectors.
     pub fn open(path: &Path, read_only: bool) -> io::Result<Self> {
-        let backend: Box<dyn BlockBackend> = if crate::qcow2::is_qcow2(path)? {
-            Box::new(crate::qcow2::Qcow2Disk::open(path, read_only)?)
-        } else {
-            Box::new(RawDisk::open(path, read_only)?)
-        };
-        Ok(Self::from_backend(backend, read_only))
+        Ok(Self::from_backend(
+            open_backend(path, read_only)?,
+            read_only,
+        ))
     }
 
     /// Construct from an already-opened [`BlockBackend`].

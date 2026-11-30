@@ -60,8 +60,8 @@ mod uefi;
 pub mod virtio;
 #[cfg(any(target_os = "linux", windows))]
 pub use boot::{
-    BootConfig, BootError, BootOutcome, DEFAULT_CMDLINE, DiskConfig, ExitReason, ShareConfig, Vm,
-    boot_linux,
+    BootConfig, BootError, BootOutcome, DEFAULT_CMDLINE, DiskBus, DiskConfig, ExitReason,
+    ShareConfig, Vm, boot_linux,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use uefi::{UefiConfig, UefiOutcome, UefiVm, boot_uefi};

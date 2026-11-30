@@ -15,9 +15,9 @@ pub mod ssh_agent;
 
 use osbx_policy::PolicySet;
 use osbx_proto::{
-    AGENT_PORT, EGRESS_PORT, ERROR, ExecRequest, FILE_SYNC_PORT, GUEST_PROXY_ADDR, MOUNT,
-    MountRequest, OK, POWEROFF, SETUP_CA, SSH_AGENT_PORT, TUNNEL_PORT, read_frame, run_exec,
-    write_frame,
+    AGENT_PORT, CHUNK, CP_PUT, CpRequest, EGRESS_PORT, ERROR, ExecRequest, FILE_SYNC_PORT,
+    GUEST_PROXY_ADDR, MOUNT, MountRequest, OK, POWEROFF, RM, RemoveRequest, SETUP_CA,
+    SSH_AGENT_PORT, STDIN, STDIN_EOF, SYNC, TUNNEL_PORT, read_frame, run_exec, write_frame,
 };
 use osbx_proxy::{
     Ca, Credentials, DirectUpstream, Event, ProxyConfig, Upstream, web_pki_client_config,
@@ -411,6 +411,79 @@ impl Sandbox {
             Some((ERROR, msg)) => Err(io::Error::other(String::from_utf8_lossy(&msg).into_owned())),
             other => Err(io::Error::other(format!(
                 "unexpected MOUNT reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Extract the tar stream `input` into the guest directory `path` (Windows agents, `CP_PUT`).
+    pub fn put_tar(&self, path: &str, mut input: impl Read + Send + 'static) -> io::Result<()> {
+        let mut s = self.agent_connection()?;
+        let req = CpRequest {
+            path: path.to_owned(),
+            rename: None,
+        };
+        write_frame(
+            &mut s,
+            CP_PUT,
+            &serde_json::to_vec(&req).map_err(io::Error::other)?,
+        )?;
+        let mut w = s.try_clone();
+        // send from a thread: the agent stops reading if extraction fails, and its reply must
+        // still get through
+        let sender = std::thread::spawn(move || -> io::Result<()> {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                write_frame(&mut w, STDIN, &buf[..n])?;
+            }
+            write_frame(&mut w, STDIN_EOF, &[])
+        });
+        let res = match read_frame(&mut s)? {
+            Some((OK, _)) => Ok(()),
+            Some((ERROR, msg)) => Err(io::Error::other(format!(
+                "extracting into {path} failed: {}",
+                String::from_utf8_lossy(&msg)
+            ))),
+            other => Err(io::Error::other(format!(
+                "unexpected CP_PUT reply: {other:?}"
+            ))),
+        };
+        if res.is_ok() {
+            sender
+                .join()
+                .map_err(|_| io::Error::other("tar sender panicked"))??;
+        }
+        res
+    }
+
+    /// Delete guest paths (`RM`). `Ok(false)`: the guest agent predates `RM`.
+    pub fn remove(&self, req: &RemoveRequest) -> io::Result<bool> {
+        self.simple_request(RM, &serde_json::to_vec(req).map_err(io::Error::other)?)
+    }
+
+    /// Flush the guest's file systems to disk (`SYNC`). `Ok(false)`: the agent predates `SYNC`.
+    pub fn sync_fs(&self) -> io::Result<bool> {
+        self.simple_request(SYNC, &[])
+    }
+
+    fn simple_request(&self, ty: u8, payload: &[u8]) -> io::Result<bool> {
+        let mut s = self.agent_connection()?;
+        write_frame(&mut s, ty, payload)?;
+        match read_frame(&mut s)? {
+            Some((OK, _)) => Ok(true),
+            Some((ERROR, msg)) => {
+                let text = String::from_utf8_lossy(&msg).into_owned();
+                if text.contains("unexpected frame") {
+                    Ok(false)
+                } else {
+                    Err(io::Error::other(text))
+                }
+            }
+            other => Err(io::Error::other(format!(
+                "unexpected reply to frame 0x{ty:02x}: {other:?}"
             ))),
         }
     }

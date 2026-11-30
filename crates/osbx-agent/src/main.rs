@@ -9,6 +9,8 @@ mod win_dokany;
 #[cfg(windows)]
 mod win_projfs;
 #[cfg(windows)]
+mod win_provision;
+#[cfg(windows)]
 mod win_sync;
 #[cfg(windows)]
 mod windows;

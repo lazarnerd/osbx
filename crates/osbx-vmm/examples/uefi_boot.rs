@@ -1,6 +1,6 @@
 //! Boot an EDK2 OVMF UEFI image inside `osbx-vmm` on Linux/KVM or Windows/WHP.
 //!
-//! `cargo run -p osbx-vmm --example uefi_boot -- [OVMF.fd] [timeout-secs] [--cdrom ISO]... [--disk IMG]... [--mem MiB] [--cpus N] [--interactive]`
+//! `cargo run -p osbx-vmm --example uefi_boot -- [OVMF.fd] [timeout-secs] [--cdrom ISO]... [--disk IMG]... [--ahci-disk IMG]... [--vars VARS.fd] [--fb OUT.ppm] [--mem MiB] [--cpus N] [--interactive]`
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
@@ -23,6 +23,7 @@ fn main() {
     let mut cdroms = Vec::new();
     let mut disks = Vec::new();
     let mut fb_out: Option<PathBuf> = None;
+    let mut vars: Option<PathBuf> = None;
     let mut pos = 0usize;
     let mut i = 0usize;
     while i < args.len() {
@@ -35,7 +36,21 @@ fn main() {
                 disks.push(DiskConfig {
                     path: PathBuf::from(&args[i + 1]),
                     read_only: false,
+                    ..Default::default()
                 });
+                i += 2;
+            }
+            "--ahci-disk" if i + 1 < args.len() => {
+                disks.push(DiskConfig {
+                    path: PathBuf::from(&args[i + 1]),
+                    read_only: false,
+                    bus: osbx_vmm::DiskBus::Ahci,
+                    ..Default::default()
+                });
+                i += 2;
+            }
+            "--vars" if i + 1 < args.len() => {
+                vars = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--mem" if i + 1 < args.len() => {
@@ -68,6 +83,7 @@ fn main() {
     let debug = std::env::var_os("OSBX_UEFI_DEBUG").is_some();
 
     let mut cfg = UefiConfig::new(firmware);
+    cfg.vars = vars;
     cfg.mem_mib = mem_mib;
     cfg.cpus = cpus;
     cfg.disks = disks;
@@ -110,6 +126,22 @@ fn main() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // with --fb, refresh the screenshot every 2 s (a stop screen shows only until the reset)
+    if let Some(p) = &fb_out {
+        while !vm.finished() && cfg.timeout.is_none_or(|t| started.elapsed() < t) {
+            std::thread::sleep(Duration::from_secs(2));
+            if let Some((w, h, bpp, data)) = vm.framebuffer() {
+                let stride = usize::from(bpp / 8);
+                if stride >= 3 {
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    for px in data.chunks_exact(stride) {
+                        ppm.extend_from_slice(&[px[2], px[1], px[0]]);
+                    }
+                    let _ = std::fs::write(p, &ppm);
+                }
+            }
         }
     }
     let remaining = cfg.timeout.map(|t| t.saturating_sub(started.elapsed()));

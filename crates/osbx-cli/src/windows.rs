@@ -156,7 +156,7 @@ pub fn find_ovmf(
     Ok((code, vars))
 }
 
-fn find_windows_agent(override_path: Option<&Path>) -> io::Result<PathBuf> {
+pub(crate) fn find_windows_agent(override_path: Option<&Path>) -> io::Result<PathBuf> {
     override_path
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -177,7 +177,7 @@ fn find_windows_agent(override_path: Option<&Path>) -> io::Result<PathBuf> {
         })
 }
 
-fn find_winfsp_msi(override_path: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn find_winfsp_msi(override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = override_path {
         return Some(p.to_path_buf());
     }
@@ -549,6 +549,7 @@ pub fn build_base(o: &BuildBaseOpts) -> io::Result<()> {
     cfg.disks = vec![osbx_vmm::DiskConfig {
         path: disk_path.clone(),
         read_only: false,
+        ..Default::default()
     }];
     cfg.cdroms = vec![o.iso.clone(), o.virtio_win.clone(), seed_iso];
     cfg.vsock_cid = Some(osbx_sandbox::GUEST_CID);

@@ -96,6 +96,18 @@ listed by `osbx policy pending`). The balanced baseline now includes Docker Hub'
 
 **Docker's `sbx/claude` workload kit runs under osbx**: `agent: claude` resolves to `docker.io/sbx/claude:latest` and is composed as the workload (published descriptors validate with their derived `deb/` provides; create-phase kit args expand from defaults). The project's `sbxenv.yaml` (claude + host-state + kvm, 4 host mounts) starts as-is: Claude Code 2.1.332 as `agent`, kit-seeded settings, session links into `./sessions`, `/dev/kvm`. OAuth (`credential@1` `oauth`): the proxy intercepts the kit's token endpoint, keeps the real tokens in the host secret store (global entry `oauth/<service>`, so a login made in one sandbox serves all of them and survives re-creation; `osbx secret rm oauth/anthropic` logs out), gives the guest placeholders, swaps them back on resource hosts and refresh requests, and writes the kit's credential file (placeholders + real expiry) at every start. `NODE_EXTRA_CA_CERTS` points Node-based agents at the sandbox CA. Verified with a fake provider (proxy test) and a seeded login in a real Claude sandbox; not yet with a real claude.ai login. Not yet: agent-sessions/skills/context capabilities (skipped, optional).
 
+**Windows guests: kits and templates.** `windows/amd64` OCI kit images (WCOW `Files/` or plain
+layout, descriptor at `ProgramData/sandbox/kit/*/kit.yaml`) are layered onto Windows templates as
+cached derived templates; `lifecycle@1` hooks run through PowerShell (or a hook's `shell:`), files go
+in through the agent. `osbx windows build` turns a Dockerfile into a template (each step in one VM
+boot, a QCOW2 layer per step, Docker-style cache; Linux stages via Docker for `COPY --from`);
+Windows workload kits with a Dockerfile recipe build their template on first create.
+`osbx windows import` makes a template from your own Windows disk (requirements: Windows and the
+agent service; drivers are self-provisioned over emulated SATA). Verified on Linux/KVM with a
+Server 2025 Core template: agent refresh and multi-step builds (cache hits, resume from the last
+cached step), mixin layering from a local registry with install hook and kit file, import of a
+disk stripped of its virtio drivers.
+
 **Libraries also verified**: Kit v3 decoding/validation against all 42 upstream example kits; sbxenv.yaml
 parsing; secrets (file store 0600, scopes, command/vault sources with cache).
 

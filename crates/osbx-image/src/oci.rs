@@ -1,5 +1,6 @@
-//! A small OCI distribution client: resolve `linux/amd64` images, cache blobs by digest, read
-//! the image configuration and single files from the layers. No Docker needed.
+//! A small OCI distribution client: resolve `linux/amd64` (or `windows/amd64`, see [`Platform`])
+//! images, cache blobs by digest, read the image configuration and single files from the layers.
+//! No Docker needed.
 //!
 //! Registries: anonymous bearer-token auth (Docker Hub, GHCR, ...), or basic credentials from
 //! `~/.docker/config.json` `auths` entries (credential helpers are not consulted). Proxies come
@@ -82,6 +83,35 @@ impl Reference {
     }
 }
 
+/// The platform an image is resolved for: a multi-platform index picks this variant, and a
+/// single-platform image must declare this `os`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Platform {
+    /// `linux/amd64` (Linux microVM root file systems).
+    #[default]
+    LinuxAmd64,
+    /// `windows/amd64` (content layered onto Windows VM templates).
+    WindowsAmd64,
+}
+
+impl Platform {
+    /// The OCI `os` value.
+    pub fn os(self) -> &'static str {
+        match self {
+            Self::LinuxAmd64 => "linux",
+            Self::WindowsAmd64 => "windows",
+        }
+    }
+
+    /// `os/arch`, as written on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxAmd64 => "linux/amd64",
+            Self::WindowsAmd64 => "windows/amd64",
+        }
+    }
+}
+
 /// The parts of an image configuration a sandbox needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageConfig {
@@ -117,6 +147,8 @@ pub struct Image {
     pub config: ImageConfig,
     /// Layers, bottom first.
     pub layers: Vec<Layer>,
+    /// The configuration's `os` (`linux`, `windows`; empty if the image does not say).
+    pub os: String,
 }
 
 impl Image {
@@ -360,6 +392,18 @@ impl Client {
         Ok((serde_json::from_slice(&data).map_err(other)?, digest))
     }
 
+    fn ref_file_for(&self, image: &str, platform: Platform) -> PathBuf {
+        let mut f = self.ref_file(image);
+        if platform != Platform::LinuxAmd64 {
+            let name = f.file_name().unwrap().to_string_lossy().replace(
+                ".json",
+                &format!("@{}.json", platform.as_str().replace('/', "-")),
+            );
+            f.set_file_name(name);
+        }
+        f
+    }
+
     fn ref_file(&self, image: &str) -> PathBuf {
         let safe: String = image
             .chars()
@@ -376,16 +420,27 @@ impl Client {
 
     /// Has `image` been resolved before (so [`Client::resolve`] works without the network)?
     pub fn has_ref(&self, image: &str) -> bool {
-        self.ref_file(image).exists()
+        self.has_ref_for(image, Platform::LinuxAmd64)
+    }
+
+    /// [`Client::has_ref`] for `platform`.
+    pub fn has_ref_for(&self, image: &str, platform: Platform) -> bool {
+        self.ref_file_for(image, platform).exists()
     }
 
     /// Resolve `image` for linux/amd64 and fetch its configuration (layers are fetched lazily
     /// by [`Client::layer_path`]). A reference resolved before is reused without the network
     /// unless `refresh`.
     pub fn resolve(&self, image: &str, refresh: bool) -> io::Result<Image> {
+        self.resolve_for(image, refresh, Platform::LinuxAmd64)
+    }
+
+    /// [`Client::resolve`] for `platform`.
+    pub fn resolve_for(&self, image: &str, refresh: bool, platform: Platform) -> io::Result<Image> {
         let r = Reference::parse(image).map_err(other)?;
+        let ref_file = self.ref_file_for(image, platform);
         let cached: Option<String> = (!refresh)
-            .then(|| std::fs::read_to_string(self.ref_file(image)).ok())
+            .then(|| std::fs::read_to_string(&ref_file).ok())
             .flatten()
             .map(|s| s.trim().to_owned());
         let start = cached.unwrap_or_else(|| r.reference.clone());
@@ -396,14 +451,14 @@ impl Client {
                 .unwrap()
                 .iter()
                 .find(|d| {
-                    d["platform"]["os"] == "linux"
+                    d["platform"]["os"] == platform.os()
                         && d["platform"]["architecture"] == "amd64"
                         && d["platform"]["variant"]
                             .as_str()
                             .is_none_or(|v| v.is_empty())
                 })
                 .and_then(|d| d["digest"].as_str())
-                .ok_or_else(|| other(format!("{image} has no linux/amd64 variant")))?
+                .ok_or_else(|| other(format!("{image} has no {} variant", platform.as_str())))?
                 .to_owned();
             (m, digest) = self.manifest(&r, &pick)?;
         }
@@ -433,11 +488,17 @@ impl Client {
                 })
                 .unwrap_or_default()
         };
+        let os = cfg["os"].as_str().unwrap_or("").to_owned();
+        if !os.is_empty() && os != platform.os() {
+            return Err(other(format!(
+                "{image} is a {os} image, but a {} image is needed here",
+                platform.as_str()
+            )));
+        }
         let mut argv = list(&c["Entrypoint"]);
         argv.extend(list(&c["Cmd"]));
-        let file = self.ref_file(image);
-        std::fs::create_dir_all(file.parent().unwrap())?;
-        std::fs::write(&file, &digest)?;
+        std::fs::create_dir_all(ref_file.parent().unwrap())?;
+        std::fs::write(&ref_file, &digest)?;
         Ok(Image {
             reference: image.to_owned(),
             config_digest,
@@ -448,6 +509,7 @@ impl Client {
                 workdir: c["WorkingDir"].as_str().unwrap_or("").to_owned(),
             },
             layers,
+            os,
         })
     }
 

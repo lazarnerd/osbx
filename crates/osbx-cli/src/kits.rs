@@ -46,7 +46,19 @@ pub struct KitRecord {
     /// Environment variables delivered by resolved create-phase kit args (`arg.env`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// `windows/amd64` for kits of Windows sandboxes (content layered onto the template, hooks
+    /// run through PowerShell by default); `None` for Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Windows workload kits: the Dockerfile that builds the kit's VM template (`osbx windows
+    /// build`), a host path. Local kits name it with `dockerfile:`; image kits carry it under
+    /// `ProgramData/sandbox/kit/<n>/recipe/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
 }
+
+/// The platform string of Windows kits.
+pub const WINDOWS_PLATFORM: &str = "windows/amd64";
 
 impl KitRecord {
     /// Parse the stored descriptor.
@@ -160,6 +172,126 @@ pub fn load(source: &str, supplied: &SuppliedKitArgs) -> io::Result<(KitRecord, 
     finish_load(source, handle, text, image, supplied)
 }
 
+/// [`load`] for a sandbox of `os`. Windows image kits are `windows/amd64` images (descriptor at
+/// `ProgramData/sandbox/kit/<n>/kit.yaml`); a local Windows workload kit may carry a Dockerfile
+/// recipe (`dockerfile:` in its YAML, or `<handle>.dockerfile`) that `osbx` builds into a VM
+/// template.
+pub fn load_for(
+    source: &str,
+    supplied: &SuppliedKitArgs,
+    windows: bool,
+) -> io::Result<(KitRecord, BTreeSet<String>)> {
+    if !windows {
+        return load(source, supplied);
+    }
+    let handle = handle_of(source);
+    let (text, image, local) = if is_local(source) {
+        let dir = std::fs::canonicalize(source)
+            .map_err(|e| io::Error::new(e.kind(), format!("kit {source}: {e}")))?;
+        let yaml = dir.join(format!("{handle}.yaml"));
+        let text = std::fs::read_to_string(&yaml)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", yaml.display())))?;
+        (text, None, Some(dir))
+    } else {
+        let staged = windows_descriptor(source)?.ok_or_else(|| {
+            io::Error::other(format!(
+                "{source} carries no Windows kit descriptor (ProgramData/sandbox/kit/<name>/kit.yaml in its windows/amd64 image)"
+            ))
+        })?;
+        (staged, Some(source.to_owned()), None)
+    };
+    let (mut k, used) = finish_load_env(source, handle, text, image.clone(), supplied, true)?;
+    k.platform = Some(WINDOWS_PLATFORM.into());
+    let d = k
+        .descriptor()
+        .map_err(|e| io::Error::other(format!("kit {source}: {e}")))?;
+    // the recipe: `dockerfile:` (companion file), inline `build:`, `<handle>.dockerfile`, or for
+    // image kits a `recipe/` directory next to the staged descriptor
+    k.recipe = match (&local, &d.dockerfile, &d.build) {
+        (Some(dir), Some(f), _) => {
+            let p = dir.join(f);
+            if !p.exists() {
+                return Err(io::Error::other(format!(
+                    "kit {source}: {} not found",
+                    p.display()
+                )));
+            }
+            Some(p.display().to_string())
+        }
+        (Some(_), None, Some(inline)) => {
+            let p = crate::state::home()
+                .join("oci/recipes")
+                .join(format!("inline-{}", short_hash(inline)))
+                .join("Dockerfile");
+            std::fs::create_dir_all(p.parent().unwrap())?;
+            std::fs::write(&p, inline)?;
+            Some(p.display().to_string())
+        }
+        (Some(dir), None, None) => {
+            let p = dir.join(format!("{}.dockerfile", k.handle));
+            p.exists().then(|| p.display().to_string())
+        }
+        (None, ..) if k.kind == "workload" => windows_image_recipe(source, &k.handle)?,
+        (None, ..) => None,
+    };
+    if k.recipe.is_some() && k.kind != "workload" {
+        return Err(io::Error::other(format!(
+            "kit {source}: only workload kits can carry a Dockerfile recipe"
+        )));
+    }
+    Ok((k, used))
+}
+
+fn short_hash(s: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn windows_descriptor(image: &str) -> io::Result<Option<String>> {
+    crate::images::windows_staged_descriptor(image)
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn windows_descriptor(image: &str) -> io::Result<Option<String>> {
+    Err(io::Error::other(format!(
+        "image kits ({image}) need a supported host"
+    )))
+}
+
+/// A Windows workload image kit's recipe: `ProgramData/sandbox/kit/<handle>/recipe/Dockerfile`,
+/// extracted (with the rest of `recipe/` as its build context) into the cache.
+#[cfg(any(target_os = "linux", windows))]
+fn windows_image_recipe(image: &str, handle: &str) -> io::Result<Option<String>> {
+    let digest = crate::images::windows_image_digest(image)?;
+    let dest = crate::state::home()
+        .join("oci/recipes")
+        .join(digest.trim_start_matches("sha256:"));
+    let df = dest.join("Dockerfile");
+    if !df.exists() {
+        let tmp = dest.with_extension("tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let n = crate::images::extract_tree(
+            image,
+            true,
+            &format!("ProgramData/sandbox/kit/{handle}/recipe"),
+            &tmp,
+        )?;
+        if n == 0 || !tmp.join("Dockerfile").exists() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Ok(None);
+        }
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::rename(&tmp, &dest)?;
+    }
+    Ok(Some(df.display().to_string()))
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn windows_image_recipe(_: &str, _: &str) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
 /// The workload kit an agent image carries, if it is one (e.g. `docker.io/sbx/claude`).
 pub fn workload_for_image(
     image: &str,
@@ -187,6 +319,17 @@ fn finish_load(
     image: Option<String>,
     supplied: &SuppliedKitArgs,
 ) -> io::Result<(KitRecord, BTreeSet<String>)> {
+    finish_load_env(source, handle, text, image, supplied, false)
+}
+
+fn finish_load_env(
+    source: &str,
+    handle: String,
+    text: String,
+    image: Option<String>,
+    supplied: &SuppliedKitArgs,
+    windows: bool,
+) -> io::Result<(KitRecord, BTreeSet<String>)> {
     let d =
         Descriptor::from_yaml(&text).map_err(|e| io::Error::other(format!("kit {source}: {e}")))?;
     // image kits carry the published form (derived provides allowed); directories are authored
@@ -213,6 +356,7 @@ fn finish_load(
     };
     // create-phase expansion: supplied kit args (else defaults), kit.env from the image's env
     let env = match &image {
+        Some(img) if windows => windows_env(img).unwrap_or_default(),
         Some(img) => image_env(img).unwrap_or_default(),
         None => BTreeMap::new(),
     };
@@ -274,6 +418,8 @@ fn finish_load(
             granted: vec![],
             skipped: vec![],
             env: arg_env,
+            platform: None,
+            recipe: None,
         },
         used_unscoped,
     ))
@@ -286,6 +432,15 @@ fn image_env(image: &str) -> io::Result<std::collections::BTreeMap<String, Strin
 }
 #[cfg(not(any(target_os = "linux", windows)))]
 fn image_env(_: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
+    Ok(Default::default())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn windows_env(image: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
+    crate::images::windows_image_env(image)
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn windows_env(_: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
     Ok(Default::default())
 }
 
@@ -1030,17 +1185,46 @@ pub struct KitFile {
     pub overwrite: bool,
 }
 
+/// The interpreter of a string hook command: the hook's `shell` (`sh`, `bash`, `powershell`,
+/// `pwsh`, `cmd`), else `/bin/sh` on Linux and Windows PowerShell on Windows.
+pub fn shell_argv(shell: Option<&str>, windows: bool) -> Vec<String> {
+    let ps = |exe: &str| {
+        [
+            exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    match shell {
+        Some("bash") => vec!["/bin/bash".into(), "-c".into()],
+        Some("sh") => vec!["/bin/sh".into(), "-c".into()],
+        Some("cmd") => vec!["cmd.exe".into(), "/d".into(), "/s".into(), "/c".into()],
+        Some("pwsh") => ps("pwsh.exe"),
+        Some("powershell") => ps("powershell.exe"),
+        _ if windows => ps("powershell.exe"),
+        _ => vec!["/bin/sh".into(), "-c".into()],
+    }
+}
+
 /// Lifecycle hooks and files of all kits: (install, startup, files), in kit order.
 pub fn lifecycle(kits: &[KitRecord]) -> (Vec<Hook>, Vec<Hook>, Vec<KitFile>) {
     let (mut install, mut startup, mut files) = (Vec::new(), Vec::new(), Vec::new());
-    let hooks = |v: Option<&ConfigValue>| -> Vec<Hook> {
+    let hooks = |v: Option<&ConfigValue>, windows: bool| -> Vec<Hook> {
         v.and_then(|x| x.as_sequence())
             .map(|s| {
                 s.iter()
                     .filter_map(|h| {
                         let argv = match h.get("command")? {
                             ConfigValue::String(c) => {
-                                vec!["/bin/sh".to_owned(), "-c".to_owned(), c.clone()]
+                                let shell = h.get("shell").and_then(|s| s.as_str());
+                                let mut a = shell_argv(shell, windows);
+                                a.push(c.clone());
+                                a
                             }
                             v => v
                                 .as_sequence()?
@@ -1073,8 +1257,9 @@ pub fn lifecycle(kits: &[KitRecord]) -> (Vec<Hook>, Vec<Hook>, Vec<KitFile>) {
             .filter(|c| c.ty.ends_with("/lifecycle@1"))
         {
             let Some(cfg) = &c.config else { continue };
-            install.extend(hooks(cfg.get("install")));
-            startup.extend(hooks(cfg.get("startup")));
+            let windows = k.platform.as_deref() == Some(WINDOWS_PLATFORM);
+            install.extend(hooks(cfg.get("install"), windows));
+            startup.extend(hooks(cfg.get("startup"), windows));
             for f in cfg
                 .get("files")
                 .and_then(|x| x.as_sequence())
@@ -1251,6 +1436,8 @@ mod tests {
             granted: vec![],
             skipped: vec![],
             env: BTreeMap::new(),
+            platform: None,
+            recipe: None,
         }
     }
 
@@ -1302,6 +1489,52 @@ mod tests {
         assert!(startup[0].background);
         assert_eq!(files[0].path, "/etc/x");
         assert!(!files[0].overwrite);
+    }
+
+    #[test]
+    fn windows_kits_run_hooks_through_powershell_unless_a_shell_is_named() {
+        let mut k = kit(
+            "wt",
+            "capabilities:\n  - type: com.docker.sandbox/lifecycle@1\n    config:\n      install: [{command: \"Write-Host hi\"}, {command: \"echo %X%\", shell: cmd}]\n",
+        );
+        k.platform = Some(WINDOWS_PLATFORM.into());
+        let mut kits = vec![k];
+        plan(&mut kits, false, false).unwrap();
+        let (install, _, _) = lifecycle(&kits);
+        assert_eq!(
+            install[0].argv,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Write-Host hi"
+            ]
+        );
+        assert_eq!(install[1].argv, ["cmd.exe", "/d", "/s", "/c", "echo %X%"]);
+        assert_eq!(shell_argv(Some("bash"), true), ["/bin/bash", "-c"]);
+    }
+
+    #[test]
+    fn windows_local_workload_kit_with_recipe_loads() {
+        let dir = std::env::temp_dir().join(format!("osbx-wk-{}/winapp", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("winapp.yaml"),
+            "schemaVersion: \"3\"\nkind: workload\ndockerfile: Dockerfile\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM win\nRUN echo hi\n").unwrap();
+        let (k, _) = load_for(dir.to_str().unwrap(), &SuppliedKitArgs::default(), true).unwrap();
+        assert_eq!(k.kind, "workload");
+        assert_eq!(k.platform.as_deref(), Some(WINDOWS_PLATFORM));
+        assert!(k.recipe.as_deref().unwrap().ends_with("Dockerfile"));
+        // a missing recipe file is an error
+        std::fs::remove_file(dir.join("Dockerfile")).unwrap();
+        assert!(load_for(dir.to_str().unwrap(), &SuppliedKitArgs::default(), true).is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

@@ -1,13 +1,19 @@
-//! Minimal ICH9 AHCI 1.3 SATA/ATAPI controller (`8086:2922`, PCI `00:1f.2`) for ISO CD-ROMs.
+//! Minimal ICH9 AHCI 1.3 SATA/ATAPI controller (`8086:2922`, PCI `00:1f.2`) for ISO CD-ROMs and
+//! SATA disks.
 //!
 //! Exposes read-only ISO9660 images as ATAPI CD-ROM drives so both OVMF (`SataControllerDxe` +
 //! `AtaAtapiPassThruDxe`) and Windows WinPE (`storahci.sys` + `cdrom.sys`) discover the Windows
 //! install ISO, `virtio-win.iso`, and `autounattend.xml` seed ISO using inbox drivers before
 //! `viostor.sys` / `viosock.sys` are installed.
+//!
+//! Disk ports speak the ATA command set (IDENTIFY DEVICE, READ/WRITE DMA (EXT), FLUSH CACHE
+//! (EXT)) over any [`BlockBackend`], so a user-supplied Windows disk without `viostor.sys` boots
+//! from Windows' inbox `storahci.sys` + `disk.sys`. NCQ is not advertised.
 
 use crate::irq::Irq;
 use crate::pci::{BarSet, BarSpec, MsiRouter, PciDevice};
 use crate::virtio::GuestMem;
+use crate::virtio::blk::BlockBackend;
 use crate::virtio::scsi::{CdromTarget, SCSI_STATUS_GOOD};
 use std::io;
 use std::path::Path;
@@ -18,13 +24,22 @@ use vm_memory::{Bytes, GuestAddress};
 pub const AHCI_BAR5_SIZE: u64 = 0x1000;
 const MAX_PORTS: usize = 6;
 const ATAPI_SIG: u32 = 0xeb14_0101;
+const ATA_SIG: u32 = 0x0000_0101;
+const SECTOR: u64 = 512;
+/// Largest transfer one command may move (65536 sectors with LBA48).
+const MAX_XFER: usize = 65536 * SECTOR as usize;
 const SSTS_ACTIVE: u32 = 0x0000_0133; // DET=3 (present+phy), SPD=3 (Gen3), IPM=1 (active)
 const STATUS_READY: u8 = 0x50; // DRDY | DSC
 const STATUS_ERR: u8 = 0x51; // DRDY | DSC | ERR
 const MSI_CAP_OFF: usize = 0x80;
 
+enum PortTarget {
+    Cdrom(CdromTarget),
+    Disk(Box<dyn BlockBackend>),
+}
+
 struct AhciPort {
-    target: CdromTarget,
+    target: PortTarget,
     clb: u64,
     fb: u64,
     is: u32,
@@ -40,30 +55,54 @@ struct AhciPort {
 }
 
 impl AhciPort {
-    fn new(target: CdromTarget) -> Self {
-        Self {
+    fn new(target: PortTarget) -> Self {
+        let mut p = Self {
             target,
             clb: 0,
             fb: 0,
             is: 0,
             ie: 0,
-            cmd: 0x0100_0006, // ATAPI | POD | SUD
+            cmd: 0,
             tfd: u32::from(STATUS_READY),
-            sig: ATAPI_SIG,
+            sig: 0,
             ssts: SSTS_ACTIVE,
             sctl: 0,
             serr: 0,
             ci: 0,
             last_sense: None,
+        };
+        p.reset();
+        p
+    }
+
+    fn is_atapi(&self) -> bool {
+        matches!(self.target, PortTarget::Cdrom(_))
+    }
+
+    /// `PxCMD` bits the hardware forces: ATAPI (bit 24) for CD-ROM ports.
+    fn cmd_fixed(&self) -> u32 {
+        if self.is_atapi() { 1 << 24 } else { 0 }
+    }
+
+    fn signature(&self) -> u32 {
+        if self.is_atapi() { ATAPI_SIG } else { ATA_SIG }
+    }
+
+    /// The signature's LBA bytes as sent in the reset D2H FIS.
+    fn sig_lba(&self) -> [u8; 3] {
+        if self.is_atapi() {
+            [0x01, 0x14, 0xeb]
+        } else {
+            [0x01, 0x00, 0x00]
         }
     }
 
     fn reset(&mut self) {
         self.is = 0;
         self.ie = 0;
-        self.cmd = 0x0100_0006;
+        self.cmd = 0x0000_0006 | self.cmd_fixed(); // POD | SUD (| ATAPI)
         self.tfd = u32::from(STATUS_READY);
-        self.sig = ATAPI_SIG;
+        self.sig = self.signature();
         self.ssts = SSTS_ACTIVE;
         self.sctl = 0;
         self.serr = 0;
@@ -111,7 +150,7 @@ impl AhciPort {
     }
 }
 
-/// ICH9 AHCI 1.3 PCI controller (`8086:2922`) exposing read-only ATAPI CD-ROM ports.
+/// ICH9 AHCI 1.3 PCI controller (`8086:2922`) exposing SATA disk and read-only ATAPI CD-ROM ports.
 pub struct AhciController {
     cfg: [u8; 256],
     bars: BarSet,
@@ -124,7 +163,7 @@ pub struct AhciController {
 }
 
 impl AhciController {
-    /// Open one or more ISO files as AHCI ATAPI CD-ROM ports `0..paths.len()`.
+    /// Open ISO files as AHCI ATAPI CD-ROM ports `0..paths.len()`.
     pub fn open(
         paths: &[impl AsRef<Path>],
         mem: GuestMem,
@@ -133,15 +172,33 @@ impl AhciController {
         intx: Irq,
         msi_router: Arc<dyn MsiRouter>,
     ) -> io::Result<Self> {
-        if paths.len() > MAX_PORTS {
+        Self::with_disks(Vec::new(), paths, mem, bar5, irq_line, intx, msi_router)
+    }
+
+    /// SATA disks on ports `0..disks.len()`, then ISO files as ATAPI CD-ROMs on the next ports.
+    pub fn with_disks(
+        disks: Vec<Box<dyn BlockBackend>>,
+        paths: &[impl AsRef<Path>],
+        mem: GuestMem,
+        bar5: u64,
+        irq_line: u8,
+        intx: Irq,
+        msi_router: Arc<dyn MsiRouter>,
+    ) -> io::Result<Self> {
+        if disks.len() + paths.len() > MAX_PORTS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("AHCI supports at most {MAX_PORTS} CD-ROM ports"),
+                format!("AHCI supports at most {MAX_PORTS} disk + CD-ROM ports"),
             ));
         }
-        let mut ports = Vec::with_capacity(paths.len());
+        let mut ports = Vec::with_capacity(disks.len() + paths.len());
+        for d in disks {
+            ports.push(AhciPort::new(PortTarget::Disk(d)));
+        }
         for p in paths {
-            ports.push(AhciPort::new(CdromTarget::open(p.as_ref())?));
+            ports.push(AhciPort::new(PortTarget::Cdrom(CdromTarget::open(
+                p.as_ref(),
+            )?)));
         }
 
         let mut cfg = [0u8; 256];
@@ -279,11 +336,44 @@ impl AhciController {
                 if cfis[15] & 0x04 != 0 {
                     port.tfd = 0x80; // BSY
                 } else {
-                    port.sig = ATAPI_SIG;
+                    port.sig = port.signature();
                     port.tfd = u32::from(STATUS_READY);
                     port.last_sense = None;
-                    port.write_d2h_fis(&mem, STATUS_READY, 0x01, [0x01, 0x14, 0xeb], 0x01, false);
+                    let lba = port.sig_lba();
+                    port.write_d2h_fis(&mem, STATUS_READY, 0x01, lba, 0x01, false);
                 }
+                continue;
+            }
+
+            if let PortTarget::Disk(disk) = &port.target {
+                let (status, err, bytes) =
+                    ata_disk_command(&mem, disk.as_ref(), &cfis, ctba, prdtl, idx);
+                if trace() {
+                    let (lba, n) = ata_lba_count(&cfis, true);
+                    eprintln!(
+                        "[ahci] port {idx} slot {slot} cmd {:#04x} feat {:#04x} lba {lba} n {n} prdtl {prdtl} -> status {status:#04x} err {err:#04x} bytes {bytes}",
+                        cfis[2], cfis[3]
+                    );
+                }
+                let _ = mem.write_slice(&bytes.to_le_bytes(), GuestAddress(hdr_addr + 4));
+                port.tfd = u32::from(status) | (u32::from(err) << 8);
+                if cfis[2] == 0xec && status == STATUS_READY {
+                    port.write_pio_fis(&mem, 0x58, STATUS_READY, bytes as u16);
+                    port.is |= 0x02; // PSS
+                }
+                port.write_d2h_fis(
+                    &mem,
+                    status,
+                    err,
+                    [cfis[4], cfis[5], cfis[6]],
+                    cfis[12],
+                    true,
+                );
+                port.is |= 0x01; // DHRS
+                if status & 0x01 != 0 {
+                    port.is |= 1 << 30; // TFES
+                }
+                raised = true;
                 continue;
             }
 
@@ -320,7 +410,10 @@ impl AhciController {
                     } else {
                         None
                     };
-                    let res = port.target.execute_cdb(idx, &cdb, prdt_cap, saved);
+                    let PortTarget::Cdrom(cdrom) = &mut port.target else {
+                        continue;
+                    };
+                    let res = cdrom.execute_cdb(idx, &cdb, prdt_cap, saved);
                     if res.status == SCSI_STATUS_GOOD {
                         let written = if !res.data_out.is_empty() {
                             write_prdt(&mem, ctba, prdtl, &res.data_out)
@@ -469,19 +562,13 @@ impl AhciController {
                         if val & (1 << 3) != 0 {
                             p.tfd &= !0x88;
                         }
-                        p.cmd = (val & 0x0100_0017) | (1 << 24);
+                        p.cmd = (val & 0x0000_0017) | p.cmd_fixed();
                         if prev_st && (p.cmd & 0x01 == 0) {
                             p.ci = 0;
                         }
                         if !prev_fre && (p.cmd & 0x10 != 0) {
-                            p.write_d2h_fis(
-                                &self.mem,
-                                STATUS_READY,
-                                0x01,
-                                [0x01, 0x14, 0xeb],
-                                0x01,
-                                false,
-                            );
+                            let lba = p.sig_lba();
+                            p.write_d2h_fis(&self.mem, STATUS_READY, 0x01, lba, 0x01, false);
                         }
                         if !prev_st && (p.cmd & 0x01 != 0) && p.ci != 0 {
                             self.process_port(port_idx);
@@ -496,20 +583,14 @@ impl AhciController {
                             p.ssts = 0;
                             p.tfd = 0x7f;
                         } else if prev_det == 1 && new_det == 0 {
-                            // COMRESET complete: link back up, ATAPI signature ready.
+                            // COMRESET complete: link back up, device signature ready.
                             p.ssts = SSTS_ACTIVE;
-                            p.sig = ATAPI_SIG;
+                            p.sig = p.signature();
                             p.tfd = u32::from(STATUS_READY);
                             p.serr |= (1 << 16) | (1 << 26); // DIAG_N | DIAG_X
                             p.last_sense = None;
-                            p.write_d2h_fis(
-                                &self.mem,
-                                STATUS_READY,
-                                0x01,
-                                [0x01, 0x14, 0xeb],
-                                0x01,
-                                false,
-                            );
+                            let lba = p.sig_lba();
+                            p.write_d2h_fis(&self.mem, STATUS_READY, 0x01, lba, 0x01, false);
                         }
                     }
                     0x30 => {
@@ -655,6 +736,161 @@ fn write_prdt(mem: &GuestMem, ctba: u64, prdtl: usize, src: &[u8]) -> u32 {
         off += take;
     }
     off as u32
+}
+
+/// Gather the PRDT's data buffers into one host buffer of at most `want` bytes.
+fn read_prdt(mem: &GuestMem, ctba: u64, prdtl: usize, want: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(want);
+    for i in 0..prdtl {
+        if out.len() >= want {
+            break;
+        }
+        let mut entry = [0u8; 16];
+        if mem
+            .read_slice(&mut entry, GuestAddress(ctba + 0x80 + (i as u64) * 16))
+            .is_err()
+        {
+            break;
+        }
+        let lo = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+        let hi = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+        let dba = (u64::from(hi) << 32) | u64::from(lo & !1);
+        let dbc =
+            ((u32::from_le_bytes(entry[12..16].try_into().unwrap()) & 0x003f_ffff) + 1) as usize;
+        let take = dbc.min(want - out.len());
+        let start = out.len();
+        out.resize(start + take, 0);
+        if mem
+            .read_slice(&mut out[start..], GuestAddress(dba))
+            .is_err()
+        {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+/// LBA and sector count of an ATA command FIS (LBA48 for the `EXT` opcodes).
+fn ata_lba_count(cfis: &[u8; 64], ext: bool) -> (u64, usize) {
+    let lo = u64::from(cfis[4]) | (u64::from(cfis[5]) << 8) | (u64::from(cfis[6]) << 16);
+    if ext {
+        let hi = u64::from(cfis[8]) | (u64::from(cfis[9]) << 8) | (u64::from(cfis[10]) << 16);
+        let n = usize::from(cfis[12]) | (usize::from(cfis[13]) << 8);
+        (lo | (hi << 24), if n == 0 { 65536 } else { n })
+    } else {
+        let n = usize::from(cfis[12]);
+        (
+            lo | (u64::from(cfis[7] & 0x0f) << 24),
+            if n == 0 { 256 } else { n },
+        )
+    }
+}
+
+/// `OSBX_AHCI_TRACE=1`: log every disk command (debugging guest storage drivers).
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OSBX_AHCI_TRACE").is_some())
+}
+
+/// Execute one ATA command against a disk port: `(status, error, bytes transferred)`.
+fn ata_disk_command(
+    mem: &GuestMem,
+    disk: &dyn BlockBackend,
+    cfis: &[u8; 64],
+    ctba: u64,
+    prdtl: usize,
+    port_idx: usize,
+) -> (u8, u8, u32) {
+    const ABRT: u8 = 0x04;
+    const IDNF: u8 = 0x10;
+    const UNC: u8 = 0x40;
+    let sectors = disk.len() / SECTOR;
+    match cfis[2] {
+        0xec => {
+            let id = build_ata_identify(port_idx, sectors);
+            (STATUS_READY, 0, write_prdt(mem, ctba, prdtl, &id))
+        }
+        // READ DMA (EXT), READ SECTORS (EXT) (PIO data still travels through the PRDT on AHCI)
+        op @ (0x25 | 0xc8 | 0x20 | 0x24) => {
+            let (lba, n) = ata_lba_count(cfis, matches!(op, 0x25 | 0x24));
+            if lba + n as u64 > sectors {
+                return (STATUS_ERR, IDNF, 0);
+            }
+            let mut buf = vec![0u8; (n * SECTOR as usize).min(MAX_XFER)];
+            match disk.read_exact_at(&mut buf, lba * SECTOR) {
+                Ok(()) => (STATUS_READY, 0, write_prdt(mem, ctba, prdtl, &buf)),
+                Err(_) => (STATUS_ERR, UNC, 0),
+            }
+        }
+        // WRITE DMA (EXT), WRITE SECTORS (EXT), WRITE DMA FUA EXT
+        op @ (0x35 | 0xca | 0x30 | 0x34 | 0x3d) => {
+            let (lba, n) = ata_lba_count(cfis, matches!(op, 0x35 | 0x34 | 0x3d));
+            if lba + n as u64 > sectors {
+                return (STATUS_ERR, IDNF, 0);
+            }
+            let want = (n * SECTOR as usize).min(MAX_XFER);
+            let buf = read_prdt(mem, ctba, prdtl, want);
+            if buf.len() < want {
+                return (STATUS_ERR, ABRT, 0);
+            }
+            let res = disk
+                .write_all_at(&buf, lba * SECTOR)
+                .and_then(|()| if op == 0x3d { disk.flush() } else { Ok(()) });
+            match res {
+                Ok(()) => (STATUS_READY, 0, buf.len() as u32),
+                Err(_) => (STATUS_ERR, UNC, 0),
+            }
+        }
+        0xe7 | 0xea => match disk.flush() {
+            Ok(()) => (STATUS_READY, 0, 0),
+            Err(_) => (STATUS_ERR, ABRT, 0),
+        },
+        // NOP-ish: DEVICE RESET, READ VERIFY (EXT), STANDBY/IDLE/CHECK POWER, SET FEATURES,
+        // INITIALIZE DEVICE PARAMETERS, SET MULTIPLE MODE, SECURITY FREEZE LOCK
+        0x00 | 0x08 | 0x40 | 0x42 | 0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe5 | 0xef | 0x91 | 0xc6
+        | 0xf5 => (STATUS_READY, 0, 0),
+        _ => (STATUS_ERR, ABRT, 0),
+    }
+}
+
+/// IDENTIFY DEVICE data for a SATA disk of `sectors` 512-byte sectors (LBA48, DMA, no NCQ).
+fn build_ata_identify(port_idx: usize, sectors: u64) -> [u8; 512] {
+    let mut words = [0u16; 256];
+    words[0] = 0x0040; // fixed disk
+    words[1] = 16383;
+    words[3] = 16;
+    words[6] = 63;
+    put_ata_str(&mut words[10..20], &format!("OSBXHD{port_idx:02}"));
+    put_ata_str(&mut words[23..27], "1.0");
+    put_ata_str(&mut words[27..47], "OSBX AHCI DISK");
+    words[47] = 0x8010; // READ/WRITE MULTIPLE: up to 16 sectors
+    words[49] = 0x0300; // DMA + LBA
+    words[53] = 0x0007;
+    let lba28 = sectors.min(0x0fff_ffff) as u32;
+    words[60] = lba28 as u16;
+    words[61] = (lba28 >> 16) as u16;
+    words[63] = 0x0007; // MDMA0-2 supported
+    words[64] = 0x0003; // PIO3/4
+    words[76] = 0x000e; // SATA Gen1/2/3, no NCQ
+    words[80] = 0x01f0; // ATA/ATAPI-4..8
+    words[82] = (1 << 14) | (1 << 5); // NOP, write cache
+    words[83] = 0x4000 | (1 << 10) | (1 << 12) | (1 << 13); // LBA48, FLUSH CACHE (EXT)
+    words[84] = 0x4000;
+    words[85] = words[82];
+    words[86] = (1 << 10) | (1 << 12) | (1 << 13);
+    words[87] = 0x4000;
+    words[88] = 0x203f; // UDMA0-5 supported, UDMA5 selected
+    for (i, w) in words[100..104].iter_mut().enumerate() {
+        *w = (sectors >> (16 * i)) as u16;
+    }
+    words[106] = 0x4000; // 512-byte logical = physical sectors
+    words[217] = 1; // non-rotating (SSD)
+    let mut out = [0u8; 512];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 fn build_atapi_identify(port_idx: usize) -> [u8; 512] {

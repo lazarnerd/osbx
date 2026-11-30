@@ -197,6 +197,7 @@ fn virtio_blk_guest_reads_and_writes_a_disk() {
         disks: vec![osbx_vmm::DiskConfig {
             path: image.clone(),
             read_only: false,
+            ..Default::default()
         }],
         vsock_cid: None,
         shares: vec![],

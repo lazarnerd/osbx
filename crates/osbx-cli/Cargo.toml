@@ -25,6 +25,9 @@ clap.workspace = true
 
 # Sandboxes: hosts with a hypervisor backend.
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 osbx-proto = { path = "../osbx-proto" }
 osbx-sandbox = { path = "../osbx-sandbox" }
 osbx-image = { path = "../osbx-image" }
@@ -39,8 +42,6 @@ uds_windows = "1"
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
-sha2 = "0.10"
-tar = { version = "0.4", default-features = false }
 
 [lints.rust]
 # Terminal handling (raw mode, window size) needs a few OS calls: unsafe is denied crate-wide

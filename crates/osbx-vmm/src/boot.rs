@@ -44,12 +44,37 @@ const E820_RAM: u32 = 1;
 pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlyprintk=serial,ttyS0 reboot=k panic=1 acpi=off pci=off nokaslr tsc=reliable i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd";
 
 /// A disk image attached as a virtio-blk device (`/dev/vda`, `/dev/vdb`, ... in order).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DiskConfig {
-    /// Raw image file.
+    /// Raw or QCOW2 image file.
     pub path: PathBuf,
     /// Expose it read-only.
     pub read_only: bool,
+    /// Controller the disk hangs off (UEFI guests only; Linux direct boot is virtio-only).
+    pub bus: DiskBus,
+    /// Serve I/O through this already-open live disk instead of opening `path` (lets the caller
+    /// snapshot the disk while the guest runs, see [`crate::qcow2::LiveDisk`]).
+    pub live: Option<std::sync::Arc<crate::qcow2::LiveDisk>>,
+}
+
+/// Which controller exposes a [`DiskConfig`] to the guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiskBus {
+    /// virtio-blk (needs `viostor.sys` in Windows guests).
+    #[default]
+    Virtio,
+    /// SATA disk on the ICH9 AHCI controller (Windows' inbox `storahci.sys`; slower).
+    Ahci,
+}
+
+impl DiskConfig {
+    /// Open the configured backend (the live disk if set, else `path`).
+    pub fn open_backend(&self) -> std::io::Result<Box<dyn crate::virtio::blk::BlockBackend>> {
+        if let Some(l) = &self.live {
+            return Ok(Box::new(l.clone()));
+        }
+        crate::virtio::blk::open_backend(&self.path, self.read_only)
+    }
 }
 
 /// A host directory shared with the guest over virtio-fs (mount with `-t virtiofs <tag>`).
@@ -288,7 +313,14 @@ impl Vm {
             Ok(())
         };
         for disk in &cfg.disks {
-            let blk = Block::open(&disk.path, disk.read_only)
+            if disk.bus != DiskBus::Virtio {
+                return Err(BootError(
+                    "Linux direct boot attaches disks over virtio-blk only".into(),
+                ));
+            }
+            let blk = disk
+                .open_backend()
+                .map(|b| Block::from_backend(b, disk.read_only))
                 .map_err(|e| BootError(format!("open disk {}: {e}", disk.path.display())))?;
             add(Box::new(blk), &mut cfg.cmdline)?;
         }
