@@ -113,7 +113,7 @@ Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: lazarnerd <83029177+lazarnerd@users.noreply.github.com>
 Installed-Size: $INSTALLED_SIZE
-Depends: libc6, libgcc-s1, e2fsprogs, fakeroot, git
+Depends: libc6, libgcc-s1, e2fsprogs, fakeroot, git, ovmf
 Homepage: https://github.com/lazarnerd/osbx
 Description: Open-source microVM sandbox runtime for coding agents
  osbx runs coding agents inside lightweight KVM microVMs driven by its own

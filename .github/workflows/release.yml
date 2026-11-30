@@ -111,7 +111,7 @@ jobs:
             cpio zstd kmod e2fsprogs gcc-mingw-w64-x86-64
 
       - name: Build guest assets
-        run: ./guest/build-assets.sh --with-osbx --with-windows-agent
+        run: ./guest/build-assets.sh --with-osbx --with-windows-agent --with-ovmf
 
       - name: Build osbx CLI (release)
         env:
@@ -135,6 +135,9 @@ jobs:
             guest/assets/osbx-agent \
             guest/assets/osbx-agent.exe \
             guest/assets/osbx-probe \
+            guest/assets/OVMF_CODE_4M.fd \
+            guest/assets/OVMF_VARS_4M.fd \
+            guest/assets/OVMF.copyright \
             guest/assets/kernel-version
 
       - uses: actions/upload-artifact@v4
@@ -166,6 +169,7 @@ jobs:
           tar -xf osbx-build.tar
           ./scripts/build-deb.sh --skip-build --version "$VERSION" --output dist/deb
           dpkg-deb -I dist/deb/osbx_*.deb
+          dpkg-deb -f dist/deb/osbx_*_*.deb Depends | grep -w ovmf
           dpkg-deb -c dist/deb/osbx_*_*.deb | grep -F ./usr/share/osbx/guest/osbx-agent.exe
 
       - uses: actions/upload-artifact@v4
@@ -231,6 +235,7 @@ jobs:
           tar -xf osbx-build.tar
           ./scripts/build-flatpak.sh --skip-build --version "$VERSION" --output dist/flatpak --repo-url "$PAGES_URL"
           ostree --repo=dist/flatpak/repo ls app/io.github.lazarnerd.osbx/x86_64/stable /files/guest/osbx-agent.exe
+          ostree --repo=dist/flatpak/repo ls app/io.github.lazarnerd.osbx/x86_64/stable /files/guest/OVMF_CODE_4M.fd /files/guest/OVMF_VARS_4M.fd /files/share/licenses/ovmf/copyright
           mkdir -p site/flatpak-repo
           cp -a dist/flatpak/repo/. site/flatpak-repo/
           cp -f dist/flatpak/osbx.flatpakrepo site/flatpak-repo/osbx.flatpakrepo

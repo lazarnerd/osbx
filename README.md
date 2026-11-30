@@ -99,6 +99,7 @@ flatpak update --user io.github.lazarnerd.osbx
 Build a standalone `.flatpak` bundle and local OSTree repository (`dist/flatpak/`), install it for your user, and add an `osbx` wrapper in `~/.local/bin/osbx`:
 
 ```bash
+./guest/build-assets.sh --with-ovmf          # once: UEFI firmware for Windows sandboxes
 ./scripts/build-flatpak.sh --install          # build + install (or upgrade in place)
 osbx vmm probe --run-guest                    # or: flatpak run io.github.lazarnerd.osbx ...
 ```
@@ -125,7 +126,7 @@ osbx run shell                               # create + start + attach (workspac
 
 ### Windows — Native WHP
 
-> **Requirements:** Windows 10 2004+ or 11 with **Windows Hypervisor Platform** enabled (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform` in an elevated PowerShell, then reboot) and Rust (MSVC). Docker is not needed—osbx pulls and unpacks OCI images itself. Guest assets are built once on Linux or WSL (`guest/build-assets.sh --with-osbx`).
+> **Requirements:** Windows 10 2004+ or 11 with **Windows Hypervisor Platform** enabled (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform` in an elevated PowerShell, then reboot) and Rust (MSVC). Docker is not needed—osbx pulls and unpacks OCI images itself. Guest assets are built once on Linux or WSL (`guest/build-assets.sh --with-osbx`; add `--with-windows-agent --with-ovmf` for Windows sandboxes).
 
 ```powershell
 scripts\install-osbx.ps1          # builds osbx.exe and installs binary + guest assets to %LOCALAPPDATA%\osbx

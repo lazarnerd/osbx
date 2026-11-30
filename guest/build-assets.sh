@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the guest assets osbx boots: a kernel and an initramfs.
 #
-#   guest/build-assets.sh [--force] [--with-osbx] [--with-windows-agent] [--offline]
+#   guest/build-assets.sh [--force] [--with-osbx] [--with-windows-agent] [--with-ovmf] [--offline]
 #
 #   --with-osbx   also build static (musl) `osbx-agent` and `osbx-probe` binaries: the agent goes
 #                 into the initramfs and into guest/assets/ (for root filesystems), the probe lets a
@@ -10,6 +10,8 @@
 #                 also cross-build `osbx-agent.exe` (x86_64-pc-windows-gnu; needs mingw-w64) into
 #                 guest/assets/ for Windows sandboxes. Alone, on top of existing assets, it builds
 #                 nothing else.
+#   --with-ovmf   also put the UEFI firmware of Windows sandboxes (Ubuntu's `ovmf` package) into
+#                 guest/assets/. Alone, on top of existing assets, it builds nothing else.
 #   --offline     no downloads: keep the kernel, modules and busybox of the existing
 #                 guest/assets/initramfs.cpio.gz and only re-install init, e2fsprogs and (with
 #                 --with-osbx) the osbx binaries. For hosts without access to the Ubuntu archive.
@@ -27,12 +29,13 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT="$HERE/assets"
-FORCE=0 WITH_OSBX=0 WITH_WINDOWS_AGENT=0 OFFLINE=0
+FORCE=0 WITH_OSBX=0 WITH_WINDOWS_AGENT=0 WITH_OVMF=0 OFFLINE=0
 for a in "$@"; do
   case "$a" in
     --force) FORCE=1 ;;
     --with-osbx) WITH_OSBX=1 ;;
     --with-windows-agent) WITH_WINDOWS_AGENT=1 ;;
+    --with-ovmf) WITH_OVMF=1 ;;
     --offline) OFFLINE=1 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
@@ -57,6 +60,27 @@ build_windows_agent() {
   echo "osbx-agent.exe $(ls -lh "$OUT/osbx-agent.exe" | awk '{print $5}')"
 }
 [ "$WITH_WINDOWS_AGENT" = 0 ] || build_windows_agent
+
+# The firmware and its license text; with --offline from the ovmf package installed on this host.
+fetch_ovmf() (
+  set -euo pipefail
+  root=""
+  if [ "$OFFLINE" = 0 ]; then
+    echo "==> downloading ovmf"
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    cd "$tmp"
+    apt-get download ovmf >/dev/null
+    root="$tmp/root"
+    dpkg-deb -x ovmf_*.deb "$root"
+  fi
+  mkdir -p "$OUT"
+  for f in OVMF_CODE_4M.fd OVMF_VARS_4M.fd; do
+    install -m 0644 "$root/usr/share/OVMF/$f" "$OUT/$f"
+  done
+  install -m 0644 "$root/usr/share/doc/ovmf/copyright" "$OUT/OVMF.copyright"
+  echo "ovmf: $(ls -lh "$OUT/OVMF_CODE_4M.fd" | awk '{print $5}') firmware"
+)
+[ "$WITH_OVMF" = 0 ] || fetch_ovmf
 
 if [ -f "$OUT/vmlinuz" ] && [ -f "$OUT/initramfs.cpio.gz" ] && [ "$FORCE" = 0 ] && [ "$WITH_OSBX" = 0 ] && [ "$OFFLINE" = 0 ]; then
   echo "assets already built in $OUT (use --force to rebuild)"; exit 0

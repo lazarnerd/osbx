@@ -15,8 +15,8 @@ runs the hypervisor probe.
 Requirements: Windows 10 2004+ / 11 with the "Windows Hypervisor Platform" optional feature
 (elevated: Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform, then reboot),
 Rust (MSVC toolchain), and built guest assets in guest\assets (see guest\README.md; they are
-built on Linux or WSL: guest/build-assets.sh --with-osbx; add --with-windows-agent for Windows
-sandboxes).
+built on Linux or WSL: guest/build-assets.sh --with-osbx; add --with-windows-agent --with-ovmf for
+Windows sandboxes).
 
 A running sandbox's supervisor runs osbx.exe from <Prefix>\bin, which Windows keeps locked:
 stop your sandboxes (osbx ls / osbx stop NAME) before reinstalling, or pass -Force to stop them.
@@ -71,7 +71,7 @@ foreach ($f in $need) {
     throw "guest asset $f missing in $Assets (build them on Linux/WSL: guest/build-assets.sh --with-osbx)"
   }
 }
-foreach ($f in $need + 'osbx-agent.exe', 'osbx-probe', 'kernel-version') {
+foreach ($f in $need + 'osbx-agent.exe', 'osbx-probe', 'kernel-version', 'OVMF_CODE_4M.fd', 'OVMF_VARS_4M.fd', 'OVMF.copyright') {
   $src = Join-Path $Assets $f
   if (Test-Path $src) { Copy-Item $src (Join-Path $Guest $f) -Force }
 }

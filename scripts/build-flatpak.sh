@@ -123,6 +123,13 @@ install -Dm0755 "$ASSETS/osbx-agent" "$BUILD_DIR/files/guest/osbx-agent"
 [ -f "$ASSETS/osbx-probe" ] && install -Dm0755 "$ASSETS/osbx-probe" "$BUILD_DIR/files/guest/osbx-probe"
 [ -f "$ASSETS/kernel-version" ] && install -Dm0644 "$ASSETS/kernel-version" "$BUILD_DIR/files/guest/kernel-version"
 
+# Windows sandboxes boot this; the Flatpak cannot see the host's ovmf package
+for f in OVMF_CODE_4M.fd OVMF_VARS_4M.fd; do
+  [ -f "$ASSETS/$f" ] || { echo "error: guest asset $ASSETS/$f missing (run ./guest/build-assets.sh --with-ovmf first)" >&2; exit 1; }
+  install -Dm0644 "$ASSETS/$f" "$BUILD_DIR/files/guest/$f"
+done
+install -Dm0644 "$ASSETS/OVMF.copyright" "$BUILD_DIR/files/share/licenses/ovmf/copyright"
+
 META="$REPO_ROOT/packaging/flatpak/$APP_ID.metainfo.xml"
 install -Dm0644 "$META" "$BUILD_DIR/files/share/metainfo/$APP_ID.metainfo.xml"
 install -Dm0644 "$REPO_ROOT/LICENSE" "$BUILD_DIR/files/share/licenses/osbx/LICENSE"

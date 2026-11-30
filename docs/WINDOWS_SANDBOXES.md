@@ -538,7 +538,7 @@ template that sandboxes or other templates are layered on is refused (they would
 |---|---|---|---|
 | `osbx-vmm` + `rust-vmm` crates (`vm-memory`, `virtio-queue`, `kvm-ioctls`) | Apache-2.0 / BSD-3-Clause | Compiled into `osbx` | Full |
 | Cloud Hypervisor / OpenVMM crates (if selectively reused) | Apache-2.0 / BSD-3-Clause / MIT | Compiled into `osbx` | Full |
-| EDK2 OVMF (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`) | BSD-2-Clause-Patent | Fetched/cached as guest asset in `$OSBX_HOME/guest/` | Full |
+| EDK2 OVMF (`OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd`) | BSD-2-Clause-Patent | Bundled in the Flatpak, a dependency of the `.deb`, or a guest asset (`build-assets.sh --with-ovmf`) | Full |
 | Red Hat `virtio-win` drivers (`viostor`, `viosock`, `viofs`, `viogpudo`) | BSD-3-Clause | Microsoft WHQL / attestation-signed (loads without test-signing on Win 11!) | Full |
 | **WinFsp** (required inside guest by `viofs`) | **GPLv3 + FLOSS linking exception** (or commercial) | Installed *inside user's Windows guest image* at build time; **not** linked into `osbx` binary | Compatible for open-source `osbx`; **flag for commercial/closed forks** (SMBv3-over-vsock avoids WinFsp if ever needed) |
 | `ms-tpm-20-ref` (optional in-process vTPM 2.0) | BSD-3-Clause / MIT (via OpenVMM) | Compiled into `osbx-vmm` if vTPM enabled | Full |
