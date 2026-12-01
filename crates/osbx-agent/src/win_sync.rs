@@ -646,11 +646,11 @@ fn guest_to_host_loop(
             }
             let local = root.join(rel.replace('/', "\\"));
             match action {
-                FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
-                    if !local.exists() && c.remove(tag, &rel, true).is_err() {
-                        client = None;
-                        break;
-                    }
+                FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME
+                    if !local.exists() && c.remove(tag, &rel, true).is_err() =>
+                {
+                    client = None;
+                    break;
                 }
                 FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME => {
                     if let Ok(meta) = fs::metadata(&local) {
