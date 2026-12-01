@@ -1413,6 +1413,25 @@ fn handle(mut conn: UnixStream, st: &State, sock: &std::path::Path, dir: &std::p
         "publish" => {
             let host: Result<SocketAddr, _> = req["host"].as_str().unwrap_or("127.0.0.1:0").parse();
             let guest = req["guest"].as_u64().and_then(|g| u16::try_from(g).ok());
+            // Re-publishing an identical mapping (e.g. `compose up` on a running sandbox) is a
+            // no-op instead of an "Address already in use" error from our own listener.
+            let existing = match (&host, guest) {
+                (Ok(h), Some(g)) if h.port() != 0 => st
+                    .ports
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(a, pg)| a == h && *pg == g)
+                    .copied(),
+                _ => None,
+            };
+            if let Some((addr, g)) = existing {
+                reply(
+                    &mut conn,
+                    json!({"ok": true, "host": addr.to_string(), "guest": g}),
+                );
+                return;
+            }
             match (host, guest) {
                 (Ok(h), Some(g)) => match st.sb.publish_port(h, g) {
                     Ok(addr) => {

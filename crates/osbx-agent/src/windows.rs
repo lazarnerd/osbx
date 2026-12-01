@@ -35,7 +35,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_PIPE_CONNECTED, GetLastError,
     HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, LocalFree, SetHandleInformation,
@@ -1945,9 +1945,20 @@ fn run_exec_conpty(conn: VsockConn, req: &ExecRequest) -> io::Result<()> {
     let rows = if req.rows == 0 { 24 } else { req.rows } as i16;
 
     let mut hpc: HPCON = 0;
-    // SAFETY: creates a Windows ConPTY bound to our pipe handles.
-    let hr =
-        unsafe { CreatePseudoConsole(COORD { X: cols, Y: rows }, in_r.0, out_w.0, 0, &mut hpc) };
+    // Right after boot (e.g. `osbx compose up` attaching as soon as the agent answers) the console
+    // infrastructure may not be ready yet and CreatePseudoConsole transiently fails with
+    // HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND); retry for a bounded time before giving up.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let hr = loop {
+        // SAFETY: creates a Windows ConPTY bound to our pipe handles.
+        let hr = unsafe {
+            CreatePseudoConsole(COORD { X: cols, Y: rows }, in_r.0, out_w.0, 0, &mut hpc)
+        };
+        if hr >= 0 || hr as u32 != 0x8007_0003 || Instant::now() >= deadline {
+            break hr;
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
     if hr < 0 {
         return Err(io::Error::other(format!(
             "CreatePseudoConsole: 0x{:08x}",

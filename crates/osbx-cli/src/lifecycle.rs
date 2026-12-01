@@ -798,6 +798,10 @@ pub fn agent_request(rec: &Record, extra: &[String]) -> ExecRequest {
     };
     let cwd = if let Some(wd) = &rec.workdir {
         Some(wd.clone())
+    } else if rec.guest_os == GuestOs::Windows {
+        // The host path means nothing inside a Windows guest (CreateProcess fails with
+        // ERROR_DIRECTORY); osbx-agent.exe defaults to C:\workspace when it is mounted.
+        None
     } else {
         match &rec.workspace {
             Some(w) => Some(crate::state::guest_path(&w.host)),
@@ -1933,5 +1937,13 @@ mod tests {
         );
         let r = agent_request(&rec, &["bash".into()]);
         assert_eq!(r.argv, ["bash"]);
+
+        // Windows guests never receive the host workspace path as their working directory
+        // (it would fail with ERROR_DIRECTORY); an explicit workdir is still honoured.
+        let mut win = rec;
+        win.guest_os = GuestOs::Windows;
+        assert_eq!(agent_request(&win, &[]).cwd, None);
+        win.workdir = Some(r"C:\src".into());
+        assert_eq!(agent_request(&win, &[]).cwd.as_deref(), Some(r"C:\src"));
     }
 }

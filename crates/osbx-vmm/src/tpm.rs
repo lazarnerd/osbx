@@ -208,10 +208,8 @@ impl Tpm2Crb {
                     self.idle = true;
                 }
             }
-            REG_CTRL_START => {
-                if val & 0x01 != 0 {
-                    self.execute_command();
-                }
+            REG_CTRL_START if val & 0x01 != 0 => {
+                self.execute_command();
             }
             REG_INT_ENABLE => {
                 self.int_enable = val;
@@ -234,13 +232,8 @@ impl Tpm2Crb {
             REG_INTF_ID_LO => 0x0002_5A11,
             REG_INTF_ID_HI | REG_CTRL_EXT_LO | REG_CTRL_EXT_HI => 0,
             REG_CTRL_REQ | REG_CTRL_CANCEL | REG_CTRL_START => 0,
-            REG_CTRL_STS => {
-                if self.idle {
-                    0x02
-                } else {
-                    0x00
-                }
-            }
+            REG_CTRL_STS if self.idle => 0x02,
+            REG_CTRL_STS => 0x00,
             REG_INT_ENABLE => self.int_enable,
             REG_INT_STS => self.int_sts,
             REG_CTRL_CMD_SIZE | REG_CTRL_RSP_SIZE => CRB_DATA_SIZE as u32,
