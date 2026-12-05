@@ -1,8 +1,7 @@
-//! On-disk state: `$OSBX_HOME` (default `$XDG_DATA_HOME/osbx` or `~/.local/share/osbx`).
+//! On-disk engine state: `$OSBX_HOME` (default `$XDG_DATA_HOME/osbx` or `~/.local/share/osbx`).
 //!
 //! ```text
 //! policy.json                 preset + rules (shared by all sandboxes)
-//! secrets/secrets.json        credential store (0700 dir, 0600 file)
 //! images/<key>.img            root filesystems built from images (read-only bases)
 //! sandboxes/<name>/sandbox.json   the sandbox's definition
 //! sandboxes/<name>/root.img       its own copy of the root filesystem
@@ -17,27 +16,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Root of all state.
+/// Root of all engine state.
 pub fn home() -> PathBuf {
-    if let Some(h) = std::env::var_os("OSBX_HOME") {
-        return PathBuf::from(h);
-    }
-    #[cfg(windows)]
-    if let Some(x) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(x).join("osbx");
-    }
-    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(x).join("osbx");
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".local/share/osbx")
+    osbx_api::transport::osbx_home()
 }
 
 /// Guest kernel/initramfs/agent: `$OSBX_ASSETS`, else `<install dir>/guest` (beside `bin/`,
 /// as the Windows and Flatpak layouts place it), else `<install dir>/share/osbx/guest`
-/// (FHS layout, e.g. `/usr/share/osbx/guest` for `/usr/bin/osbx`), else `$OSBX_HOME/guest`.
+/// (FHS layout, e.g. `/usr/share/osbx/guest` for `/usr/bin/osbxd`), else `$OSBX_HOME/guest`.
 pub fn assets_dir() -> PathBuf {
     if let Some(a) = std::env::var_os("OSBX_ASSETS") {
         return PathBuf::from(a);
@@ -96,10 +82,7 @@ pub fn sandbox_dir(name: &str) -> PathBuf {
     home().join("sandboxes").join(name)
 }
 
-/// The supervisor's control socket. Unix socket paths are limited to ~108 bytes, so when the
-/// sandbox directory is too deep the socket lives in a short per-user runtime directory instead
-/// (`$XDG_RUNTIME_DIR` or the temp dir), keyed by the state root so separate `OSBX_HOME`s never
-/// collide.
+/// The supervisor's internal control socket (`osbxd` <-> `osbxd __supervise`).
 pub fn control_socket(name: &str) -> PathBuf {
     let p = sandbox_dir(name).join("control.sock");
     if p.as_os_str().len() < 100 {
@@ -108,11 +91,7 @@ pub fn control_socket(name: &str) -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    // FNV-1a of the state root: stable, dependency-free, collision risk irrelevant at this scale
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in home().to_string_lossy().bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
+    let h = osbx_api::transport::hash_path(&home());
     base.join(format!("osbx-{h:016x}"))
         .join(format!("{name}.sock"))
 }
@@ -151,7 +130,7 @@ fn is_default_backend(b: &osbx_spec::ShareBackend) -> bool {
 /// A workspace binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
-    /// Absolute host path.
+    /// Absolute host path on the engine machine.
     pub host: PathBuf,
     /// Mode.
     pub mode: WorkspaceMode,
@@ -163,7 +142,7 @@ pub struct Workspace {
 /// An additional host-directory share (bind mount or named volume).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredShare {
-    /// Absolute host directory.
+    /// Absolute host directory on the engine machine.
     pub host_dir: PathBuf,
     /// Absolute path inside the guest.
     pub guest_path: String,
@@ -199,7 +178,7 @@ pub enum GuestOs {
     Windows,
 }
 
-/// A sandbox definition.
+/// A sandbox definition persisted at `$OSBX_HOME/sandboxes/<name>/sandbox.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// Name.
@@ -248,17 +227,13 @@ pub struct Record {
     /// Attach an emulated CRB vTPM 2.0 device (`0xFED4_0000`, Windows UEFI guests).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vtpm: bool,
-    /// Bus of the root disk when not virtio-blk (`"ahci"`: templates imported without working
-    /// virtio storage drivers).
+    /// Bus of the root disk when not virtio-blk (`"ahci"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bus: Option<String>,
-    /// Optional explicit allowlist of granted credentials/subscriptions (e.g.
-    /// `["anthropic:personal", "anthropic:work", "openai"]`). When `Some`, the host proxy
-    /// injects/saves only credentials matching this allowlist.
+    /// Optional explicit allowlist of granted credentials/subscriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_secrets: Option<Vec<String>>,
-    /// Deterministic fingerprint of the last approved `osbx-spec::SandboxSpec` (used by
-    /// `compose up`/`run` and `env run` to require plan approval on new or changed sandboxes).
+    /// Deterministic fingerprint of the last approved `osbx-spec::SandboxSpec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_hash: Option<String>,
     /// Unix seconds.
@@ -277,6 +252,7 @@ impl Record {
             .map_err(|e| io::Error::new(e.kind(), format!("no sandbox named {name:?} ({e})")))?;
         serde_json::from_slice(&data).map_err(|e| io::Error::other(format!("{}: {e}", p.display())))
     }
+
     /// Write it back (atomically).
     pub fn save(&self) -> io::Result<()> {
         let dir = sandbox_dir(&self.name);
@@ -286,6 +262,7 @@ impl Record {
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
         )
     }
+
     /// All sandboxes, sorted by name.
     pub fn all() -> Vec<Record> {
         let mut v: Vec<Record> = std::fs::read_dir(home().join("sandboxes"))
@@ -297,22 +274,22 @@ impl Record {
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
-}
 
-/// Path to the credential-binding approvals file (`$OSBX_HOME/secrets/credentials.yaml`).
-pub fn bindings_path() -> PathBuf {
-    home().join("secrets").join("credentials.yaml")
-}
-
-/// Load credential bindings if `credentials.yaml` exists (`Ok(None)` when absent).
-pub fn load_bindings() -> io::Result<Option<osbx_secrets::Bindings>> {
-    let p = bindings_path();
-    match std::fs::read_to_string(&p) {
-        Ok(s) => osbx_secrets::Bindings::from_yaml(&s)
-            .map(Some)
-            .map_err(|e| io::Error::other(format!("{}: {e}", p.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    /// Default working directory for `exec` / `run` on this sandbox.
+    pub fn default_cwd(&self) -> Option<String> {
+        if let Some(wd) = &self.workdir {
+            Some(wd.clone())
+        } else if self.guest_os == GuestOs::Windows {
+            // The host path means nothing inside a Windows guest (CreateProcess fails with
+            // ERROR_DIRECTORY); osbx-agent.exe defaults to C:\workspace when mounted.
+            None
+        } else {
+            match &self.workspace {
+                Some(w) => Some(guest_path(&w.host)),
+                None if !self.launch.workdir.is_empty() => Some(self.launch.workdir.clone()),
+                None => None,
+            }
+        }
     }
 }
 
@@ -364,6 +341,7 @@ impl StoredPolicy {
             Err(e) => Err(e),
         }
     }
+
     /// Save.
     pub fn save(&self) -> io::Result<()> {
         std::fs::create_dir_all(home())?;
@@ -372,6 +350,7 @@ impl StoredPolicy {
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
         )
     }
+
     /// Turn into an evaluable policy (invalid stored rules are reported, not silently dropped).
     pub fn to_policy(&self) -> Result<PolicySet, String> {
         let mut p = PolicySet::new(self.preset.parse::<Preset>()?);
@@ -452,14 +431,14 @@ mod tests {
     #[test]
     fn assets_dir_finds_sibling_and_fhs_layouts() {
         let root = std::env::temp_dir().join(format!(
-            "osbx-assets-test-{}-{}",
+            "osbx-engine-assets-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         ));
-        let exe = root.join("usr/bin/osbx");
+        let exe = root.join("usr/bin/osbxd");
         let fhs = root.join("usr/share/osbx/guest");
         let sibling = root.join("usr/guest");
 

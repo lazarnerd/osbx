@@ -117,6 +117,10 @@ fn release_workflow_triggers_on_release_and_decouples_deb_and_flatpak() {
         build.contains("--with-windows-agent") && build.contains("guest/assets/osbx-agent.exe"),
         "build job must build and bundle osbx-agent.exe"
     );
+    assert!(
+        build.contains("target/release/osbxd") && build.contains("target/release/osbx-secretsd"),
+        "build job must bundle osbxd and osbx-secretsd alongside osbx"
+    );
     let agent = serde_yaml_ng::to_string(agent).unwrap();
     assert!(
         agent.contains("gh release upload") && agent.contains("osbx-agent.exe"),
@@ -165,9 +169,9 @@ fn build_deb_script_honors_version_override_and_rejects_invalid_version() {
     std::fs::write(assets.join("initramfs.cpio.gz"), b"dummy-initrd").unwrap();
     std::fs::write(assets.join("osbx-agent"), b"dummy-agent").unwrap();
     std::fs::write(assets.join("osbx-agent.exe"), b"dummy-windows-agent").unwrap();
-    let stub_bin = target_release.join("osbx");
-    std::fs::write(&stub_bin, b"#!/bin/sh\necho osbx\n").unwrap();
-    {
+    for name in ["osbx", "osbxd", "osbx-secretsd"] {
+        let stub_bin = target_release.join(name);
+        std::fs::write(&stub_bin, format!("#!/bin/sh\necho {name}\n")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -223,7 +227,11 @@ fn build_deb_script_honors_version_override_and_rejects_invalid_version() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let exe = "./usr/share/osbx/guest/osbx-agent.exe";
-    assert!(contents(&deb_flag).contains(exe));
+    let deb_contents = contents(&deb_flag);
+    assert!(deb_contents.contains(exe));
+    assert!(deb_contents.contains("./usr/bin/osbx"));
+    assert!(deb_contents.contains("./usr/bin/osbxd"));
+    assert!(deb_contents.contains("./usr/bin/osbx-secretsd"));
     // ... and local builds without it still work.
     std::fs::remove_file(assets.join("osbx-agent.exe")).unwrap();
 

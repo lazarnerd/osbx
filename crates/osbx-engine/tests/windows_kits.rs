@@ -11,12 +11,14 @@
 //!   `windows/amd64` kit image that installs `C:\Program Files\e2etool\e2etool.cmd`, image layering
 //!   is checked too.
 
+mod common;
+
 #[cfg(any(target_os = "linux", windows))]
 use std::path::PathBuf;
 use std::process::Command;
 
-fn osbx_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_osbx")
+fn osbx_bin() -> &'static std::path::Path {
+    common::osbx_bin()
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -65,6 +67,8 @@ fn windows_subcommands_are_exposed() {
 #[test]
 fn build_refuses_a_missing_base_template_without_booting() {
     let dir = scratch("nobase");
+    let home = dir.join("home");
+    let _daemons = common::LocalDaemons::start(&home, &[]);
     std::fs::write(
         dir.join("Dockerfile"),
         "FROM no-such-template\nRUN echo hi\n",
@@ -73,7 +77,7 @@ fn build_refuses_a_missing_base_template_without_booting() {
     let out = Command::new(osbx_bin())
         .args(["windows", "build", "-t", "x"])
         .arg(&dir)
-        .env("OSBX_HOME", dir.join("home"))
+        .env("OSBX_HOME", &home)
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -82,6 +86,7 @@ fn build_refuses_a_missing_base_template_without_booting() {
         err.contains("no-such-template") && err.contains("no such template"),
         "{err}"
     );
+    drop(_daemons);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -93,6 +98,7 @@ fn build_refuses_unsupported_instructions_and_parse_errors() {
     let home = dir.join("home");
     let tpl = home.join("templates");
     std::fs::create_dir_all(&tpl).unwrap();
+    let _daemons = common::LocalDaemons::start(&home, &[]);
     // a fake Windows template: never booted, the Dockerfile is rejected before any VM starts
     std::fs::write(
         tpl.join("fake.json"),
@@ -113,6 +119,7 @@ fn build_refuses_unsupported_instructions_and_parse_errors() {
         err.contains("only ARG may come before the first FROM"),
         "{err}"
     );
+    drop(_daemons);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -126,6 +133,7 @@ mod live {
         base: PathBuf,
         home: PathBuf,
         sandboxes: Vec<String>,
+        _daemons: common::LocalDaemons,
     }
 
     impl Env {
@@ -232,10 +240,12 @@ mod live {
             std::os::unix::fs::symlink(tpl_dir.join(&f), home.join("templates").join(&f)).unwrap();
         }
         std::os::unix::fs::symlink(&assets, home.join("guest")).unwrap();
+        let daemons = common::LocalDaemons::start(&home, &[]);
         let mut env = Env {
             base: base.clone(),
             home,
             sandboxes: Vec::new(),
+            _daemons: daemons,
         };
 
         // 1. refresh the template's agent: the current one is needed for SYNC and raw_tail

@@ -14,7 +14,11 @@
 //! data dir); skips with a note otherwise.
 
 #[cfg(target_os = "linux")]
+mod common;
+
+#[cfg(target_os = "linux")]
 mod live {
+    use super::common;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
@@ -24,11 +28,12 @@ mod live {
         base: PathBuf,
         home: PathBuf,
         assets: PathBuf,
+        _daemons: common::LocalDaemons,
     }
 
     impl WinEnv {
         fn cmd(&self, args: &[&str]) -> Command {
-            let mut c = Command::new(env!("CARGO_BIN_EXE_osbx"));
+            let mut c = Command::new(common::osbx_bin());
             c.args(args)
                 .env("OSBX_HOME", &self.home)
                 .env("OSBX_ASSETS", &self.assets)
@@ -57,7 +62,7 @@ mod live {
         fn run_tty(&self, guest_cmd: &str) -> (bool, String) {
             let line = format!(
                 "{} run --name {NAME} -- {guest_cmd}",
-                env!("CARGO_BIN_EXE_osbx")
+                common::osbx_bin().display()
             );
             let o = Command::new("script")
                 .args(["-qec", &line, "/dev/null"])
@@ -197,10 +202,13 @@ sandboxes:
             ),
         )
         .unwrap();
+        let daemons =
+            common::LocalDaemons::start(&home, &[("OSBX_ASSETS", assets.to_str().unwrap())]);
         let env = WinEnv {
             base: base.clone(),
             home,
             assets,
+            _daemons: daemons,
         };
         let compose_up = || {
             env.ok(&[

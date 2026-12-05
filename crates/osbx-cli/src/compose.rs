@@ -82,7 +82,7 @@ pub fn load(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let dir = crate::state::plain_path(
+    let dir = crate::sys::plain_path(
         &std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?,
     );
     let dir_str = dir.to_string_lossy().into_owned();
@@ -170,7 +170,7 @@ pub fn spec_hash(spec: &osbx_spec::SandboxSpec) -> String {
 }
 
 fn secret_status(
-    store: Option<&osbx_secrets::FileStore>,
+    stored: Option<&[osbx_api::types::SecretMeta]>,
     sandbox_name: &str,
     key: &str,
     sec: &osbx_spec::SecretSpec,
@@ -182,18 +182,20 @@ fn secret_status(
             osbx_spec::SecretSource::Command(_) => "from host command".into(),
         };
     }
-    use osbx_secrets::{Scope, SecretStore};
-    let Some(st) = store else {
-        return "host store unreadable".into();
+    let Some(list) = stored else {
+        return "secrets service unavailable".into();
     };
-    let has_sb = st
-        .get(&Scope::Sandbox(sandbox_name.to_owned()), key)
-        .ok()
-        .flatten()
-        .is_some();
-    let has_global = st.get(&Scope::Global, key).ok().flatten().is_some();
+    use osbx_api::types::SecretScopeDto;
+    let has_sb = list
+        .iter()
+        .any(|m| m.scope == SecretScopeDto::Sandbox(sandbox_name.to_owned()) && m.service == key);
+    let has_global = list
+        .iter()
+        .any(|m| m.scope == SecretScopeDto::Global && m.service == key);
     let oauth_key = format!("oauth/{key}");
-    let has_oauth = st.get(&Scope::Global, &oauth_key).ok().flatten().is_some();
+    let has_oauth = list
+        .iter()
+        .any(|m| m.scope == SecretScopeDto::Global && m.service == oauth_key);
     match (has_sb, has_global, has_oauth) {
         (true, _, true) => "stored on host (sandbox api-key + oauth)".into(),
         (true, _, false) => "stored on host (sandbox api-key)".into(),
@@ -236,9 +238,51 @@ fn secret_domains(key: &str, sec: &osbx_spec::SecretSpec) -> Vec<String> {
     domains
 }
 
+/// Validate that `spec` can be deployed to a remote engine (no local host mounts or local kit
+/// directories that only exist on the client machine).
+pub fn validate_remote_spec(key: &str, spec: &osbx_spec::SandboxSpec) -> Result<(), String> {
+    if spec.workspace.is_some() {
+        return Err(format!(
+            "sandbox {key:?}: local workspace mounts are not supported on remote engines (remove `workspace:` or use named volumes + `osbx cp`)"
+        ));
+    }
+    for k in &spec.kits {
+        if k.kind == osbx_spec::KitSourceKind::Local {
+            return Err(format!(
+                "sandbox {key:?}: local kit directory {:?} cannot be deployed to a remote engine (publish it as an OCI kit image first)",
+                k.source
+            ));
+        }
+        if !k.mounts.is_empty() {
+            return Err(format!(
+                "sandbox {key:?}: kit {:?} declares local host mounts, which are not supported on remote engines",
+                k.handle
+            ));
+        }
+    }
+    for m in &spec.mounts {
+        if matches!(
+            m.kind,
+            osbx_spec::MountKind::Bind
+                | osbx_spec::MountKind::KitMount
+                | osbx_spec::MountKind::Clone
+        ) {
+            return Err(format!(
+                "sandbox {key:?}: local {:?} mount {:?} -> {:?} is not supported on remote engines (use named volumes or `osbx cp`)",
+                m.kind, m.source, m.target
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Render a human-readable plan/check summary for a compiled [`osbx_spec::ProjectSpec`].
-pub fn format_plan(project: &osbx_spec::ProjectSpec, profiles: &[String]) -> String {
-    format_plan_with_changes(project, profiles, &BTreeMap::new())
+pub fn format_plan(
+    project: &osbx_spec::ProjectSpec,
+    profiles: &[String],
+    stored_secrets: Option<&[osbx_api::types::SecretMeta]>,
+) -> String {
+    format_plan_with_changes(project, profiles, &BTreeMap::new(), stored_secrets)
 }
 
 /// Render a plan summary annotated with per-sandbox [`PlanChange`] badges (`[NEW]`, `[CHANGED]`,
@@ -247,6 +291,7 @@ pub fn format_plan_with_changes(
     project: &osbx_spec::ProjectSpec,
     profiles: &[String],
     changes: &BTreeMap<String, PlanChange>,
+    stored_secrets: Option<&[osbx_api::types::SecretMeta]>,
 ) -> String {
     let mut out = String::new();
     if let Some(name) = &project.name {
@@ -261,7 +306,6 @@ pub fn format_plan_with_changes(
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    let store = osbx_secrets::FileStore::open(crate::state::home().join("secrets")).ok();
 
     for (key, sb) in &project.sandboxes {
         let rname = runtime_name(project.name.as_deref(), key, sb);
@@ -350,7 +394,7 @@ pub fn format_plan_with_changes(
                     format!(" -> {}", doms.join(", "))
                 };
                 let opt = if sec.required { "" } else { " (optional)" };
-                let st = secret_status(store.as_ref(), &rname, sname, sec);
+                let st = secret_status(stored_secrets, &rname, sname, sec);
                 out += &format!("    - {sname}{dom_str}{opt} [{st}]\n");
                 if sec.is_literal() {
                     out += &format!(

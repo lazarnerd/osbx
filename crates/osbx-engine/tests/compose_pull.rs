@@ -3,6 +3,8 @@
 
 #![cfg(any(target_os = "linux", windows))]
 
+mod common;
+
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -172,7 +174,8 @@ sandboxes:
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_osbx");
+    let _daemons = common::LocalDaemons::start(&home, &[("OSBX_BUILDER", "native")]);
+    let bin = common::osbx_bin();
 
     // 1. First `osbx compose pull` pulls both kits and caches their blobs & refs.
     let first = Command::new(bin)

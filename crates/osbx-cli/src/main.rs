@@ -1,41 +1,21 @@
-//! `osbx` command line: sandbox lifecycle (Linux/KVM and Windows/WHP hosts), persistent policy and secrets,
-//! and offline tools for policies, kits, sbxenv.yaml and the hypervisor.
+//! `osbx` command-line interface: pure thin client for local and remote `osbxd` engines and
+//! `osbx-secretsd` services, plus offline tools for policies, kits, `sbxenv.yaml`, and
+//! `osbx-compose.yml`.
 
-// On hosts without a hypervisor backend (e.g. macOS), `kits` and `state` stay compiled so their
-// unit tests run even though `lifecycle`/`supervisor`/`client` are cfg-gated out.
-#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-
-#[cfg(any(target_os = "linux", windows))]
 mod client;
 mod compose;
-mod dockerfile;
-#[cfg(any(target_os = "linux", windows))]
-mod images;
-#[cfg(any(target_os = "linux", windows))]
-mod iso9660;
-mod kits;
-#[cfg(any(target_os = "linux", windows))]
+mod context;
 mod lifecycle;
-#[cfg(any(target_os = "linux", windows))]
-mod mslink;
-mod state;
-#[cfg(any(target_os = "linux", windows))]
-mod supervisor;
-#[cfg(any(target_os = "linux", windows))]
 mod sys;
-#[cfg(any(target_os = "linux", windows))]
-mod winbuild;
-#[cfg(any(target_os = "linux", windows))]
-mod windows;
-#[cfg(any(target_os = "linux", windows))]
-mod winiso;
-#[cfg(any(target_os = "linux", windows))]
-mod wintpl;
 
 use clap::{Args, Parser, Subcommand};
+use osbx_api::types::{
+    GuestOsDto, WindowsBuildBaseReq, WindowsBuildReq, WindowsImportReq, WindowsInstallerDto,
+};
 use osbx_policy::{
     Action, Decision, Destination, Origin, PolicySet, Preset, Request, Rule, balanced_baseline,
 };
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -45,6 +25,8 @@ use std::process::ExitCode;
     about = "Open sandbox runtime for coding agents"
 )]
 struct Cli {
+    #[command(flatten)]
+    conn: context::ConnectionArgs,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -58,9 +40,9 @@ struct CreateArgs {
     /// Image to build the root filesystem from (default: the agent's image; shell = ubuntu:24.04)
     #[arg(long)]
     image: Option<String>,
-    /// Workspace directory (default: the current directory)
+    /// Workspace directory (default: current directory locally; omitted on remote engines)
     #[arg(long, short = 'w')]
-    workspace: Option<std::path::PathBuf>,
+    workspace: Option<PathBuf>,
     /// Do not mount any workspace
     #[arg(long, conflicts_with_all = ["workspace", "clone"])]
     no_workspace: bool,
@@ -107,6 +89,11 @@ struct CreateArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage saved remote/local engine and secrets contexts
+    Context {
+        #[command(subcommand)]
+        command: ContextCmd,
+    },
     /// Create a sandbox (does not start it)
     Create {
         #[command(flatten)]
@@ -207,12 +194,6 @@ enum Cmd {
         #[command(subcommand)]
         command: SecretCmd,
     },
-    /// Internal: the per-sandbox supervisor
-    #[command(name = "__supervise", hide = true)]
-    Supervise {
-        /// Sandbox name
-        name: String,
-    },
     /// Network policy tools
     Policy {
         #[command(subcommand)]
@@ -235,7 +216,7 @@ enum Cmd {
         #[command(subcommand)]
         command: ComposeCmd,
     },
-    /// Hypervisor tools
+    /// Hypervisor tools (runs on the target engine)
     Vmm {
         #[command(subcommand)]
         command: VmmCmd,
@@ -247,13 +228,42 @@ enum Cmd {
     },
 }
 
-// parsed once per process: variant size does not matter
+#[derive(Subcommand)]
+enum ContextCmd {
+    /// List saved contexts
+    Ls,
+    /// Save a named remote context (stored with mode 0600); pass --host, --token/--token-stdin,
+    /// --tls-ca, --secrets-host, --secrets-token, --secrets-tls-ca
+    Create {
+        /// Context name (cannot be "local")
+        name: String,
+        /// Read the engine bearer token from stdin
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Switch the active context (`local` resets to the local engine)
+    Use {
+        /// Context name
+        name: String,
+    },
+    /// Remove a saved context
+    Rm {
+        /// Context name
+        name: String,
+    },
+    /// Show details of a context (tokens redacted)
+    Show {
+        /// Context name (defaults to current context)
+        name: Option<String>,
+    },
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum WindowsCmd {
     /// List the Windows installer ISOs and drivers osbx can download
     Sources,
-    /// Download an ISO into the cache and print its path (see `osbx windows sources`)
+    /// Download an ISO into the engine's cache and print its path
     Fetch {
         /// Source name, e.g. win11 or virtio-win
         source: String,
@@ -261,12 +271,12 @@ enum WindowsCmd {
         #[arg(long)]
         accept_eula: bool,
     },
-    /// Build a reusable Windows base template unattended from an ISO inside osbx-vmm (Linux/KVM or Windows/WHP)
+    /// Build a reusable Windows base template unattended from an ISO on the target engine
     #[command(group(clap::ArgGroup::new("installer").required(true).args(["iso", "iso_url", "source"])))]
     BuildBase {
-        /// Your own Windows installation ISO
+        /// Windows installation ISO path on the engine host
         #[arg(long)]
-        iso: Option<std::path::PathBuf>,
+        iso: Option<PathBuf>,
         /// Download the installation ISO from this https URL
         #[arg(long)]
         iso_url: Option<String>,
@@ -281,19 +291,17 @@ enum WindowsCmd {
         accept_eula: bool,
         /// Red Hat signed virtio-win.iso (auto-detected or downloaded if omitted)
         #[arg(long)]
-        virtio_win: Option<std::path::PathBuf>,
+        virtio_win: Option<PathBuf>,
         /// Replace an existing template of this name
         #[arg(long)]
         force: bool,
         /// Template name saved under $OSBX_HOME/templates/<name>
         #[arg(long)]
         name: String,
-        /// Edition profile: core (Server Core), desktop (Server Desktop Experience), or win11
-        /// (default: the --source's, else core)
+        /// Edition profile: core, desktop, or win11
         #[arg(long, value_parser = ["core", "desktop", "win11"])]
         profile: Option<String>,
-        /// Image index inside install.wim (default: the --source's, else 1 for core, 2 for desktop,
-        /// 6 for win11)
+        /// Image index inside install.wim
         #[arg(long)]
         image_index: Option<u32>,
         /// Virtual QCOW2 disk size in GiB
@@ -305,52 +313,48 @@ enum WindowsCmd {
         /// vCPUs during install (1-32)
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=32))]
         cpus: u8,
-        /// Path to OVMF_CODE_4M.fd (auto-detected if omitted)
+        /// Path to OVMF_CODE_4M.fd on the engine host
         #[arg(long)]
-        firmware_code: Option<std::path::PathBuf>,
-        /// Path to OVMF_VARS_4M.fd (auto-detected if omitted)
+        firmware_code: Option<PathBuf>,
+        /// Path to OVMF_VARS_4M.fd on the engine host
         #[arg(long)]
-        firmware_vars: Option<std::path::PathBuf>,
-        /// Path to osbx-agent.exe (auto-detected if omitted)
+        firmware_vars: Option<PathBuf>,
+        /// Path to osbx-agent.exe on the engine host
         #[arg(long)]
-        agent_exe: Option<std::path::PathBuf>,
-        /// Path to WinFsp MSI installer (enables in-guest virtio-fs C:\workspace mounts)
+        agent_exe: Option<PathBuf>,
+        /// Path to WinFsp MSI installer on the engine host
         #[arg(long)]
-        winfsp: Option<std::path::PathBuf>,
-        /// Path to Dokany 2 MSI installer (enables LGPL-3.0 runtime-loaded virtio-fs mounts)
+        winfsp: Option<PathBuf>,
+        /// Path to Dokany 2 MSI installer on the engine host
         #[arg(long)]
-        dokany: Option<std::path::PathBuf>,
+        dokany: Option<PathBuf>,
         /// Attach an emulated CRB vTPM 2.0 device during installation (Windows 11)
         #[arg(long)]
         vtpm: bool,
-        /// Your Windows product key. Without it, the win11 and win11-latest sources install with Microsoft's published
-        /// install key and stays unactivated
+        /// Windows product key
         #[arg(long)]
         product_key: Option<String>,
         /// Maximum minutes to wait for unattended setup
         #[arg(long, default_value_t = 45)]
         timeout_mins: u64,
     },
-    /// Turn your own Windows VM disk into a template
-    ///
-    /// Requirements: Windows (GPT/UEFI, past OOBE) with `osbx-agent.exe --install-service` run
-    /// once. Virtio drivers, the current agent and WinFsp are installed during import.
+    /// Turn a Windows VM disk on the engine host into a template
     Import {
-        /// The disk: raw, QCOW2 v3 or fixed VHD (convert VHDX/VMDK with qemu-img first)
-        disk: std::path::PathBuf,
-        /// Template name saved under $OSBX_HOME/templates/<name>
+        /// Disk path on the engine host (raw, QCOW2 v3, or fixed VHD)
+        disk: PathBuf,
+        /// Template name
         #[arg(long)]
         name: String,
-        /// virtio-win.iso (auto-detected or downloaded if omitted)
+        /// virtio-win.iso path on the engine host
         #[arg(long)]
-        virtio_win: Option<std::path::PathBuf>,
-        /// osbx-agent.exe to install (auto-detected if omitted)
+        virtio_win: Option<PathBuf>,
+        /// osbx-agent.exe path on the engine host
         #[arg(long)]
-        agent_exe: Option<std::path::PathBuf>,
-        /// WinFsp MSI to install (auto-detected if omitted; optional)
+        agent_exe: Option<PathBuf>,
+        /// WinFsp MSI path on the engine host
         #[arg(long)]
-        winfsp: Option<std::path::PathBuf>,
-        /// Attach a vTPM (Windows 11 installs that require one)
+        winfsp: Option<PathBuf>,
+        /// Attach a vTPM
         #[arg(long)]
         vtpm: bool,
         /// Guest RAM in MiB
@@ -362,21 +366,21 @@ enum WindowsCmd {
         /// Minutes to wait for each boot
         #[arg(long, default_value_t = 20)]
         timeout_mins: u64,
-        /// Keep the disk on emulated SATA (AHCI) instead of switching to virtio-blk
+        /// Keep the disk on emulated SATA (AHCI)
         #[arg(long)]
         ahci: bool,
         /// Replace an existing template of this name
         #[arg(long)]
         force: bool,
     },
-    /// Build a Windows template from a Dockerfile (each step runs in a VM; steps are cached)
+    /// Build a Windows template from a Dockerfile on the engine host
     Build {
         /// Build context directory
         #[arg(default_value = ".")]
-        context: std::path::PathBuf,
+        context: PathBuf,
         /// Dockerfile (default: <context>/Dockerfile)
         #[arg(short = 'f', long = "file")]
-        file: Option<std::path::PathBuf>,
+        file: Option<PathBuf>,
         /// Output template name
         #[arg(short = 't', long = "tag")]
         name: String,
@@ -403,36 +407,9 @@ enum WindowsCmd {
 
 #[derive(Subcommand)]
 enum VmmCmd {
-    /// Boot a Linux kernel in a fresh microVM on this host (Linux/KVM only)
-    ///
-    /// Exit status: 0 if the guest shut itself down, 1 on crash/timeout/error.
-    Boot {
-        /// bzImage kernel
-        #[arg(long)]
-        kernel: std::path::PathBuf,
-        /// initramfs (cpio, optionally gzip)
-        #[arg(long)]
-        initrd: Option<std::path::PathBuf>,
-        /// Extra kernel arguments, appended to the defaults (console on COM1, no ACPI/PCI probing)
-        #[arg(long, default_value = "")]
-        append: String,
-        /// Guest RAM in MiB
-        #[arg(long, default_value_t = 256)]
-        mem: usize,
-        /// Kill the guest after this many seconds (0 = never)
-        #[arg(long, default_value_t = 60)]
-        timeout: u64,
-        /// Interactive: forward stdin to the guest console (adds osbx.mode=shell)
-        #[arg(long)]
-        interactive: bool,
-    },
-    /// Check whether this host can grant the `kvm@1` capability (exit 0 = yes)
-    ///
-    /// Follows the spec's usability contract: /dev/kvm opens read-write, KVM_GET_API_VERSION is
-    /// 12, KVM_CREATE_VM succeeds, /dev/vhost-vsock opens and answers VHOST_GET_FEATURES. Also
-    /// reports whether a sandbox could run its own KVM (nested virtualization).
+    /// Check whether the target engine host can grant the `kvm@1` capability (exit 0 = yes)
     Probe {
-        /// Additionally boot a tiny guest and check it runs (a device node alone proves little)
+        /// Additionally boot a tiny guest and check it runs
         #[arg(long)]
         run_guest: bool,
         /// Exit non-zero unless a sandbox could also run its own KVM
@@ -447,7 +424,7 @@ enum KitCmd {
     Validate {
         /// Descriptor files
         #[arg(required = true)]
-        files: Vec<std::path::PathBuf>,
+        files: Vec<PathBuf>,
     },
 }
 
@@ -457,22 +434,22 @@ enum EnvCmd {
     Run {
         /// Environment file
         #[arg(default_value = "sbxenv.yaml")]
-        file: std::path::PathBuf,
+        file: PathBuf,
         /// Value for a declared env arg, `name=value` (repeatable)
         #[arg(long = "env-arg")]
         env_args: Vec<String>,
         /// Start without attaching
         #[arg(long, short = 'd')]
         detach: bool,
-        /// Auto-approve the plan when creating or updating a sandbox (required non-interactively)
+        /// Auto-approve the plan when creating or updating a sandbox
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Parse and validate an sbxenv.yaml (layered over ~/.sbxenv.yaml unless --no-user-base)
+    /// Parse and validate an sbxenv.yaml
     Check {
         /// Project file
         #[arg(default_value = "sbxenv.yaml")]
-        file: std::path::PathBuf,
+        file: PathBuf,
         /// Value for a declared env arg, `name=value` (repeatable)
         #[arg(long = "env-arg")]
         env_args: Vec<String>,
@@ -484,7 +461,7 @@ enum EnvCmd {
     Config {
         /// Project file
         #[arg(default_value = "sbxenv.yaml")]
-        file: std::path::PathBuf,
+        file: PathBuf,
         /// Value for a declared env arg, `name=value` (repeatable)
         #[arg(long = "env-arg")]
         env_args: Vec<String>,
@@ -502,7 +479,7 @@ enum EnvCmd {
 struct ComposeGlobalArgs {
     /// Compose file(s) to load in order (default: osbx-compose.yml or osbx-compose.yaml)
     #[arg(short = 'f', long = "file")]
-    files: Vec<std::path::PathBuf>,
+    files: Vec<PathBuf>,
     /// Enable optional profile(s) (repeatable)
     #[arg(long = "profile")]
     profiles: Vec<String>,
@@ -521,7 +498,7 @@ enum ComposeCmd {
         /// Start without attaching
         #[arg(long, short = 'd')]
         detach: bool,
-        /// Auto-approve the plan when creating or updating sandboxes (required non-interactively)
+        /// Auto-approve the plan when creating or updating sandboxes
         #[arg(long, short = 'y')]
         yes: bool,
         /// Specific sandbox key(s) to start (default: all active)
@@ -529,7 +506,7 @@ enum ComposeCmd {
     },
     /// Create/start one sandbox and attach (or run an alternate command)
     Run {
-        /// Auto-approve the plan when creating or updating the sandbox (required non-interactively)
+        /// Auto-approve the plan when creating or updating the sandbox
         #[arg(long, short = 'y')]
         yes: bool,
         /// Sandbox key (optional if only one active sandbox exists)
@@ -538,7 +515,7 @@ enum ComposeCmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Pull the latest OCI images and kits referenced by selected sandboxes
+    /// Pull the latest OCI images and kits referenced by selected sandboxes on the target engine
     Pull {
         /// Continue pulling remaining images if one fails
         #[arg(long)]
@@ -577,7 +554,7 @@ enum SecretCmd {
         /// Only for this sandbox (overrides the global value there)
         #[arg(long)]
         sandbox: Option<String>,
-        /// Host command printing the secret (resolved at use, cached 55 min)
+        /// Host command printing the secret (resolved on secretsd, cached 55 min)
         #[arg(long)]
         command: Option<String>,
         /// Vault reference (op://... or an AWS Secrets Manager ARN)
@@ -601,7 +578,7 @@ enum SecretCmd {
         /// Mechanism (api-key | oauth)
         #[arg(long, default_value = "api-key")]
         mechanism: String,
-        /// Allowed domain pattern (repeatable; defaults to built-in domains for built-in API-key services)
+        /// Allowed domain pattern (repeatable)
         #[arg(long = "domain")]
         domains: Vec<String>,
     },
@@ -644,12 +621,12 @@ enum PolicyCmd {
         #[arg(required = true)]
         dests: Vec<String>,
     },
-    /// List destinations a running sandbox tried to reach that no rule decides (refused, awaiting approval)
+    /// List destinations a running sandbox tried to reach that no rule decides
     Pending {
         /// Sandbox name
         name: String,
     },
-    /// Approve destinations for a sandbox (adds sandbox-scoped allow rules; takes effect immediately)
+    /// Approve destinations for a sandbox
     Approve {
         /// Allow for all sandboxes instead of just this one
         #[arg(long)]
@@ -671,13 +648,11 @@ enum PolicyCmd {
     /// List the baseline destinations of the `balanced` preset
     Baseline,
     /// Evaluate one connection against a preset plus extra rules (offline)
-    ///
-    /// Exit status: 0 allowed, 1 denied, 2 needs approval, 64 usage error.
     Check {
         /// allow-all | balanced | deny-all
         #[arg(long, default_value = "balanced")]
         preset: String,
-        /// Extra allow rule (repeatable), e.g. `myhost:22`
+        /// Extra allow rule (repeatable)
         #[arg(long)]
         allow: Vec<String>,
         /// Extra deny rule (repeatable)
@@ -691,7 +666,6 @@ enum PolicyCmd {
     },
 }
 
-/// `40g`, `512m` or a plain number of MiB.
 fn parse_size(s: &str) -> Result<u64, String> {
     let t = s.trim().to_ascii_lowercase();
     let (num, mult) = match t.chars().last() {
@@ -724,7 +698,6 @@ fn code(r: std::io::Result<i32>) -> ExitCode {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn create_opts(a: CreateArgs, agent: String) -> lifecycle::CreateOpts {
     lifecycle::CreateOpts {
         agent,
@@ -743,13 +716,14 @@ fn create_opts(a: CreateArgs, agent: String) -> lifecycle::CreateOpts {
         template: a.template,
         root_size_mib: a.disk,
         guest_os: match a.os.as_deref() {
-            Some("windows") => Some(state::GuestOs::Windows),
-            Some("linux") => Some(state::GuestOs::Linux),
+            Some("windows") => Some(GuestOsDto::Windows),
+            Some("linux") => Some(GuestOsDto::Linux),
             _ => None,
         },
         mounts: Default::default(),
         workdir: None,
         extra_shares: Vec::new(),
+        named_volumes: Vec::new(),
         firewall: None,
         vtpm: a.vtpm,
         share_backend: a
@@ -758,423 +732,55 @@ fn create_opts(a: CreateArgs, agent: String) -> lifecycle::CreateOpts {
             .unwrap_or(osbx_spec::ShareBackend::Auto),
         allowed_secrets: None,
         spec_hash: None,
+        pull_policy: None,
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn lifecycle_cmd(cmd: Cmd) -> ExitCode {
-    use lifecycle as l;
-    match cmd {
-        Cmd::Create { args, agent } => match l::create(&create_opts(args, agent)) {
-            Ok(name) => {
-                println!("{name}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => done(Err(e)),
-        },
-        Cmd::Run {
-            args,
-            agent,
-            command,
-        } => code(l::run(&create_opts(args, agent), &command)),
-        Cmd::Start { name } => done(l::start(&name)),
-        Cmd::Stop { name } => done(l::stop(&name)),
-        Cmd::Rm { force, names } => done(names.iter().try_for_each(|n| l::rm(n, force))),
-        Cmd::Ls => done(l::ls()),
-        Cmd::Exec {
-            interactive,
-            tty,
-            user,
-            workdir,
-            env,
-            gui,
-            name,
-            command,
-        } => {
-            let env = env
-                .iter()
-                .filter_map(|kv| kv.split_once('='))
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect();
-            // Linux commands start in the workspace unless told otherwise; Windows commands start
-            // in an explicit workdir if configured (otherwise osbx-agent.exe defaults to C:\workspace
-            // when mounted).
-            let cwd = workdir.or_else(|| {
-                state::Record::load(&name).ok().and_then(|r| {
-                    if r.guest_os == state::GuestOs::Linux {
-                        r.workdir
-                            .or_else(|| r.workspace.map(|w| state::guest_path(&w.host)))
-                    } else {
-                        r.workdir
-                    }
-                })
-            });
-            let req = osbx_proto::ExecRequest {
-                argv: command,
-                env,
-                cwd,
-                user,
-                gui,
-                ..Default::default()
-            };
-            code(client::exec(
-                &name,
-                req,
-                client::Attach {
-                    stdin: interactive,
-                    tty,
-                },
-            ))
-        }
-        Cmd::Cp { src, dst } => done(client::cp(&src, &dst)),
-        Cmd::Ports { name, publish } => done(l::ports(&name, publish.as_deref())),
-        Cmd::Logs { name } => done(l::logs(&name)),
-        Cmd::Save { name, template } => done(l::save(&name, &template)),
-        Cmd::Templates => done(l::templates()),
-        Cmd::Secret {
-            command:
-                SecretCmd::Set {
-                    service,
-                    sandbox,
-                    command,
-                    reference,
-                },
-        } => done(l::secret_set(&service, sandbox, command, reference)),
-        Cmd::Secret {
-            command: SecretCmd::Ls,
-        } => done(l::secret_ls()),
-        Cmd::Secret {
-            command: SecretCmd::Rm { service, sandbox },
-        } => done(l::secret_rm(&service, sandbox)),
-        Cmd::Secret {
-            command:
-                SecretCmd::Bind {
-                    service,
-                    mechanism,
-                    domains,
-                },
-        } => done(l::secret_bind(&service, &mechanism, &domains)),
-        Cmd::Secret {
-            command: SecretCmd::Unbind { service, mechanism },
-        } => done(l::secret_unbind(&service, mechanism.as_deref())),
-        Cmd::Secret {
-            command: SecretCmd::Bindings,
-        } => done(l::secret_bindings()),
-        Cmd::Supervise { name } => done(supervisor::supervise(&name)),
-        Cmd::Policy {
-            command: PolicyCmd::Ls,
-        } => done(l::policy_ls()),
-        Cmd::Policy {
-            command: PolicyCmd::Pending { name },
-        } => done(l::policy_pending(&name)),
-        Cmd::Policy {
-            command:
-                PolicyCmd::Approve {
-                    all_sandboxes,
-                    name,
-                    dests,
-                },
-        } => done(l::policy_approve(&name, &dests, all_sandboxes)),
-        Cmd::Policy {
-            command: PolicyCmd::Init { preset },
-        } => done(l::policy_init(&preset)),
-        Cmd::Policy {
-            command: PolicyCmd::Allow { sandbox, dests },
-        } => done(l::policy_add("allow", &dests, sandbox)),
-        Cmd::Policy {
-            command: PolicyCmd::Deny { sandbox, dests },
-        } => done(l::policy_add("deny", &dests, sandbox)),
-        Cmd::Policy {
-            command: PolicyCmd::Rm { sandbox, dest },
-        } => done(l::policy_rm(&dest, sandbox)),
-        Cmd::Env {
-            command:
-                EnvCmd::Run {
-                    file,
-                    env_args,
-                    detach,
-                    yes,
-                },
-        } => code(l::env_run(&file, &env_args, detach, yes)),
-        Cmd::Windows {
-            command: WindowsCmd::Sources,
-        } => done(winiso::list()),
-        Cmd::Windows {
-            command:
-                WindowsCmd::Fetch {
-                    source,
-                    accept_eula,
-                },
-        } => done(
-            winiso::source(&source)
-                .and_then(|s| winiso::fetch(s, accept_eula))
-                .map(|p| println!("{}", p.display())),
-        ),
-        Cmd::Windows {
-            command:
-                WindowsCmd::BuildBase {
-                    iso,
-                    iso_url,
-                    iso_sha256,
-                    source,
-                    accept_eula,
-                    virtio_win,
-                    force,
-                    name,
-                    profile,
-                    image_index,
-                    disk_gib,
-                    mem,
-                    cpus,
-                    firmware_code,
-                    firmware_vars,
-                    agent_exe,
-                    winfsp,
-                    dokany,
-                    vtpm,
-                    product_key,
-                    timeout_mins,
-                },
-        } => {
-            let installer = match (iso, iso_url, source) {
-                (Some(p), ..) => windows::Installer::File(p),
-                (_, Some(url), _) => windows::Installer::Url {
-                    url,
-                    sha256: iso_sha256,
-                },
-                (_, _, Some(id)) => windows::Installer::Source { id, accept_eula },
-                // clap's `installer` group requires one of the three
-                _ => unreachable!(),
-            };
-            done(windows::build_base(&windows::BuildBaseOpts {
-                installer,
-                virtio_win,
-                force,
-                name,
-                profile,
-                image_index,
-                disk_gib,
-                mem_mib: mem,
-                cpus,
-                firmware_code,
-                firmware_vars,
-                agent_exe,
-                winfsp_msi: winfsp,
-                dokany_msi: dokany,
-                vtpm,
-                product_key,
-                timeout_mins,
-            }))
-        }
-        Cmd::Windows {
-            command:
-                WindowsCmd::Import {
-                    disk,
-                    name,
-                    virtio_win,
-                    agent_exe,
-                    winfsp,
-                    vtpm,
-                    mem,
-                    cpus,
-                    timeout_mins,
-                    ahci,
-                    force,
-                },
-        } => done(wintpl::import(&wintpl::ImportOpts {
-            disk,
-            name,
-            virtio_win,
-            agent_exe,
-            winfsp_msi: winfsp,
-            vtpm,
-            mem_mib: mem,
-            cpus,
-            timeout_mins,
-            ahci,
-            force,
-        })),
-        Cmd::Windows {
-            command:
-                WindowsCmd::Build {
-                    context,
-                    file,
-                    name,
-                    build_arg,
-                    base,
-                    allow,
-                    no_cache,
-                    mem,
-                    cpus,
-                },
-        } => {
-            let mut build_args = std::collections::BTreeMap::new();
-            for a in build_arg {
-                match a.split_once('=') {
-                    Some((k, v)) => build_args.insert(k.to_owned(), v.to_owned()),
-                    // `--build-arg NAME` takes the value from the environment, as in Docker
-                    None => match std::env::var(&a) {
-                        Ok(v) => build_args.insert(a, v),
-                        Err(_) => continue,
-                    },
-                };
-            }
-            done(winbuild::build(&winbuild::BuildOpts {
-                dockerfile: file.unwrap_or_else(|| context.join("Dockerfile")),
-                context,
-                name,
-                build_args,
-                base,
-                allow,
-                no_cache,
-                mem_mib: mem,
-                cpus,
-                ..Default::default()
-            }))
-        }
-        Cmd::Compose {
-            opts,
-            command:
-                ComposeCmd::Up {
-                    detach,
-                    yes,
-                    sandboxes,
-                },
-        } => code(l::compose_up(
-            &opts.files,
-            &opts.profiles,
-            &opts.args,
-            opts.no_user_base,
-            detach,
-            yes,
-            &sandboxes,
-        )),
-        Cmd::Compose {
-            opts,
-            command:
-                ComposeCmd::Run {
-                    yes,
-                    sandbox,
-                    command,
-                },
-        } => code(l::compose_run(
-            &opts.files,
-            &opts.profiles,
-            &opts.args,
-            opts.no_user_base,
-            yes,
-            sandbox.as_deref(),
-            &command,
-        )),
-        Cmd::Compose {
-            opts,
-            command:
-                ComposeCmd::Pull {
-                    ignore_pull_failures,
-                    sandboxes,
-                },
-        } => done(l::compose_pull(
-            &opts.files,
-            &opts.profiles,
-            &opts.args,
-            opts.no_user_base,
-            ignore_pull_failures,
-            &sandboxes,
-        )),
-        Cmd::Compose {
-            opts,
-            command: ComposeCmd::Down { rm, sandboxes },
-        } => done(l::compose_down(
-            &opts.files,
-            &opts.profiles,
-            &opts.args,
-            opts.no_user_base,
-            rm,
-            &sandboxes,
-        )),
-        Cmd::Compose {
-            opts,
-            command: ComposeCmd::Ps,
-        } => done(l::compose_ps(
-            &opts.files,
-            &opts.profiles,
-            &opts.args,
-            opts.no_user_base,
-        )),
-        _ => unreachable!("not a lifecycle command"),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn lifecycle_cmd(_: Cmd) -> ExitCode {
-    eprintln!(
-        "error: sandboxes need a hypervisor backend; osbx supports Linux (KVM) and Windows (WHP) hosts"
-    );
-    ExitCode::from(1)
+fn opt_path_str(p: Option<PathBuf>) -> Option<String> {
+    p.map(|p| p.to_string_lossy().into_owned())
 }
 
 fn main() -> ExitCode {
-    let cmd = Cli::parse().command;
-    let lifecycle = matches!(
-        cmd,
-        Cmd::Create { .. }
-            | Cmd::Run { .. }
-            | Cmd::Start { .. }
-            | Cmd::Stop { .. }
-            | Cmd::Rm { .. }
-            | Cmd::Ls
-            | Cmd::Exec { .. }
-            | Cmd::Cp { .. }
-            | Cmd::Ports { .. }
-            | Cmd::Logs { .. }
-            | Cmd::Save { .. }
-            | Cmd::Windows { .. }
-            | Cmd::Templates
-            | Cmd::Secret { .. }
-            | Cmd::Supervise { .. }
-            | Cmd::Policy {
-                command: PolicyCmd::Ls
-                    | PolicyCmd::Pending { .. }
-                    | PolicyCmd::Approve { .. }
-                    | PolicyCmd::Init { .. }
-                    | PolicyCmd::Allow { .. }
-                    | PolicyCmd::Deny { .. }
-                    | PolicyCmd::Rm { .. }
-            }
-            | Cmd::Env {
-                command: EnvCmd::Run { .. }
-            }
-            | Cmd::Compose {
-                command: ComposeCmd::Up { .. }
-                    | ComposeCmd::Run { .. }
-                    | ComposeCmd::Pull { .. }
-                    | ComposeCmd::Down { .. }
-                    | ComposeCmd::Ps,
-                ..
-            }
-    );
-    if lifecycle {
-        return lifecycle_cmd(cmd);
-    }
-    match cmd {
-        Cmd::Vmm {
-            command:
-                VmmCmd::Boot {
-                    kernel,
-                    initrd,
-                    append,
-                    mem,
-                    timeout,
-                    interactive,
-                },
-        } => vmm_boot(kernel, initrd, &append, mem, timeout, interactive),
-        Cmd::Vmm {
-            command:
-                VmmCmd::Probe {
-                    run_guest,
-                    require_nested,
-                },
-        } => vmm_probe(run_guest, require_nested),
+    let cli = Cli::parse();
+    let conn = cli.conn;
+    use lifecycle as l;
+
+    match cli.command {
+        // ---- Contexts (local config only) ----------------------------------
+        Cmd::Context { command } => done(match command {
+            ContextCmd::Ls => context::list(),
+            ContextCmd::Create { name, token_stdin } => match conn.host {
+                Some(host) => {
+                    if token_stdin && conn.token.is_some() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "cannot combine --token and --token-stdin",
+                        ))
+                    } else {
+                        context::create(
+                            &name,
+                            &host,
+                            conn.token,
+                            token_stdin,
+                            conn.tls_ca,
+                            conn.secrets_host,
+                            conn.secrets_token,
+                            conn.secrets_tls_ca,
+                            conn.allow_insecure_http,
+                        )
+                    }
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "context create requires --host <URL>",
+                )),
+            },
+            ContextCmd::Use { name } => context::use_context(&name),
+            ContextCmd::Rm { name } => context::remove(&name),
+            ContextCmd::Show { name } => context::show(name.as_deref()),
+        }),
+
+        // ---- Offline tools -------------------------------------------------
         Cmd::Kit {
             command: KitCmd::Validate { files },
         } => kit_validate(&files),
@@ -1185,7 +791,7 @@ fn main() -> ExitCode {
                     env_args,
                     no_user_base,
                 },
-        } => env_check(&file, &env_args, no_user_base),
+        } => env_check(&conn, &file, &env_args, no_user_base),
         Cmd::Env {
             command:
                 EnvCmd::Config {
@@ -1198,7 +804,7 @@ fn main() -> ExitCode {
         Cmd::Compose {
             opts,
             command: ComposeCmd::Plan | ComposeCmd::Check,
-        } => compose_plan(&opts),
+        } => compose_plan(&conn, &opts),
         Cmd::Compose {
             opts,
             command: ComposeCmd::Config { json },
@@ -1221,13 +827,368 @@ fn main() -> ExitCode {
                     target,
                 },
         } => match check(&preset, &allow, &deny, &sandbox, &target) {
-            Ok(code) => ExitCode::from(code),
+            Ok(c) => ExitCode::from(c),
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::from(64)
             }
         },
-        _ => unreachable!("handled above"),
+
+        // ---- Secrets service commands (`osbx-secretsd`) --------------------
+        Cmd::Secret { command } => {
+            let secrets = match context::resolve_secrets_client(&conn) {
+                Ok(c) => c,
+                Err(e) => return done(Err(e)),
+            };
+            done(match command {
+                SecretCmd::Set {
+                    service,
+                    sandbox,
+                    command,
+                    reference,
+                } => l::secret_set(&secrets, &service, sandbox, command, reference),
+                SecretCmd::Ls => l::secret_ls(&secrets),
+                SecretCmd::Rm { service, sandbox } => l::secret_rm(&secrets, &service, sandbox),
+                SecretCmd::Bind {
+                    service,
+                    mechanism,
+                    domains,
+                } => l::secret_bind(&secrets, &service, &mechanism, &domains),
+                SecretCmd::Unbind { service, mechanism } => {
+                    l::secret_unbind(&secrets, &service, mechanism.as_deref())
+                }
+                SecretCmd::Bindings => l::secret_bindings(&secrets),
+            })
+        }
+
+        // ---- Engine daemon commands (`osbxd`) ------------------------------
+        cmd => {
+            let engine = match context::resolve_engine_client(&conn) {
+                Ok(c) => c,
+                Err(e) => return done(Err(e)),
+            };
+            match cmd {
+                Cmd::Create { args, agent } => {
+                    match l::create(&engine, &create_opts(args, agent)) {
+                        Ok(name) => {
+                            println!("{name}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => done(Err(e)),
+                    }
+                }
+                Cmd::Run {
+                    args,
+                    agent,
+                    command,
+                } => code(l::run(&engine, &create_opts(args, agent), &command)),
+                Cmd::Start { name } => done(l::start(&engine, &name)),
+                Cmd::Stop { name } => done(l::stop(&engine, &name)),
+                Cmd::Rm { force, names } => {
+                    done(names.iter().try_for_each(|n| l::rm(&engine, n, force)))
+                }
+                Cmd::Ls => done(l::ls(&engine)),
+                Cmd::Exec {
+                    interactive,
+                    tty,
+                    user,
+                    workdir,
+                    env,
+                    gui,
+                    name,
+                    command,
+                } => {
+                    let env = env
+                        .iter()
+                        .filter_map(|kv| kv.split_once('='))
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect();
+                    let req = osbx_proto::ExecRequest {
+                        argv: command,
+                        env,
+                        cwd: workdir,
+                        user,
+                        gui,
+                        ..Default::default()
+                    };
+                    code(client::exec(
+                        &engine,
+                        &name,
+                        req,
+                        client::Attach {
+                            stdin: interactive,
+                            tty,
+                        },
+                    ))
+                }
+                Cmd::Cp { src, dst } => done(client::cp(&engine, &src, &dst)),
+                Cmd::Ports { name, publish } => done(l::ports(&engine, &name, publish.as_deref())),
+                Cmd::Logs { name } => done(l::logs(&engine, &name)),
+                Cmd::Save { name, template } => done(l::save(&engine, &name, &template)),
+                Cmd::Templates => done(l::templates(&engine)),
+                Cmd::Policy { command } => done(match command {
+                    PolicyCmd::Ls => l::policy_ls(&engine),
+                    PolicyCmd::Init { preset } => l::policy_init(&engine, &preset),
+                    PolicyCmd::Allow { sandbox, dests } => {
+                        l::policy_add(&engine, "allow", &dests, sandbox)
+                    }
+                    PolicyCmd::Deny { sandbox, dests } => {
+                        l::policy_add(&engine, "deny", &dests, sandbox)
+                    }
+                    PolicyCmd::Pending { name } => l::policy_pending(&engine, &name),
+                    PolicyCmd::Approve {
+                        all_sandboxes,
+                        name,
+                        dests,
+                    } => l::policy_approve(&engine, &name, &dests, all_sandboxes),
+                    PolicyCmd::Rm { sandbox, dest } => l::policy_rm(&engine, &dest, sandbox),
+                    PolicyCmd::Baseline | PolicyCmd::Check { .. } => unreachable!(),
+                }),
+                Cmd::Vmm {
+                    command:
+                        VmmCmd::Probe {
+                            run_guest,
+                            require_nested,
+                        },
+                } => match l::vmm_probe(&engine, run_guest, require_nested) {
+                    Ok(true) => ExitCode::SUCCESS,
+                    Ok(false) => ExitCode::from(1),
+                    Err(e) => done(Err(e)),
+                },
+                Cmd::Windows { command } => done(match command {
+                    WindowsCmd::Sources => l::windows_sources(&engine),
+                    WindowsCmd::Fetch {
+                        source,
+                        accept_eula,
+                    } => l::windows_fetch(&engine, &source, accept_eula),
+                    WindowsCmd::BuildBase {
+                        iso,
+                        iso_url,
+                        iso_sha256,
+                        source,
+                        accept_eula,
+                        virtio_win,
+                        force,
+                        name,
+                        profile,
+                        image_index,
+                        disk_gib,
+                        mem,
+                        cpus,
+                        firmware_code,
+                        firmware_vars,
+                        agent_exe,
+                        winfsp,
+                        dokany,
+                        vtpm,
+                        product_key,
+                        timeout_mins,
+                    } => {
+                        let installer = match (iso, iso_url, source) {
+                            (Some(p), ..) => WindowsInstallerDto::File {
+                                path: p.to_string_lossy().into_owned(),
+                            },
+                            (_, Some(url), _) => WindowsInstallerDto::Url {
+                                url,
+                                sha256: iso_sha256,
+                            },
+                            (_, _, Some(id)) => WindowsInstallerDto::Source { id, accept_eula },
+                            _ => unreachable!(),
+                        };
+                        l::windows_build_base(
+                            &engine,
+                            WindowsBuildBaseReq {
+                                installer,
+                                virtio_win: opt_path_str(virtio_win),
+                                force,
+                                name,
+                                profile,
+                                image_index,
+                                disk_gib,
+                                mem_mib: mem,
+                                cpus,
+                                firmware_code: opt_path_str(firmware_code),
+                                firmware_vars: opt_path_str(firmware_vars),
+                                agent_exe: opt_path_str(agent_exe),
+                                winfsp_msi: opt_path_str(winfsp),
+                                dokany_msi: opt_path_str(dokany),
+                                vtpm,
+                                product_key,
+                                timeout_mins,
+                            },
+                        )
+                    }
+                    WindowsCmd::Import {
+                        disk,
+                        name,
+                        virtio_win,
+                        agent_exe,
+                        winfsp,
+                        vtpm,
+                        mem,
+                        cpus,
+                        timeout_mins,
+                        ahci,
+                        force,
+                    } => l::windows_import(
+                        &engine,
+                        &WindowsImportReq {
+                            disk: disk.to_string_lossy().into_owned(),
+                            name,
+                            virtio_win: opt_path_str(virtio_win),
+                            agent_exe: opt_path_str(agent_exe),
+                            winfsp_msi: opt_path_str(winfsp),
+                            vtpm,
+                            mem_mib: mem,
+                            cpus,
+                            timeout_mins,
+                            ahci,
+                            force,
+                        },
+                    ),
+                    WindowsCmd::Build {
+                        context,
+                        file,
+                        name,
+                        build_arg,
+                        base,
+                        allow,
+                        no_cache,
+                        mem,
+                        cpus,
+                    } => {
+                        let mut build_args = std::collections::BTreeMap::new();
+                        for a in build_arg {
+                            match a.split_once('=') {
+                                Some((k, v)) => build_args.insert(k.to_owned(), v.to_owned()),
+                                None => match std::env::var(&a) {
+                                    Ok(v) => build_args.insert(a, v),
+                                    Err(_) => continue,
+                                },
+                            };
+                        }
+                        let dockerfile = file.unwrap_or_else(|| context.join("Dockerfile"));
+                        let (context, dockerfile) = if !engine.is_remote() {
+                            (
+                                std::fs::canonicalize(&context)
+                                    .map(|p| sys::plain_path(&p))
+                                    .unwrap_or(context),
+                                std::fs::canonicalize(&dockerfile)
+                                    .map(|p| sys::plain_path(&p))
+                                    .unwrap_or(dockerfile),
+                            )
+                        } else {
+                            (context, dockerfile)
+                        };
+                        l::windows_build(
+                            &engine,
+                            &WindowsBuildReq {
+                                dockerfile: dockerfile.to_string_lossy().into_owned(),
+                                context: context.to_string_lossy().into_owned(),
+                                name,
+                                build_args,
+                                base,
+                                allow,
+                                no_cache,
+                                mem_mib: mem,
+                                cpus,
+                            },
+                        )
+                    }
+                }),
+                Cmd::Env {
+                    command:
+                        EnvCmd::Run {
+                            file,
+                            env_args,
+                            detach,
+                            yes,
+                        },
+                } => {
+                    let secrets = match context::resolve_secrets_client(&conn) {
+                        Ok(c) => c,
+                        Err(e) => return done(Err(e)),
+                    };
+                    code(l::env_run(&engine, &secrets, &file, &env_args, detach, yes))
+                }
+                Cmd::Compose { opts, command } => match command {
+                    ComposeCmd::Up {
+                        detach,
+                        yes,
+                        sandboxes,
+                    } => {
+                        let secrets = match context::resolve_secrets_client(&conn) {
+                            Ok(c) => c,
+                            Err(e) => return done(Err(e)),
+                        };
+                        code(l::compose_up(
+                            &engine,
+                            &secrets,
+                            &opts.files,
+                            &opts.profiles,
+                            &opts.args,
+                            opts.no_user_base,
+                            detach,
+                            yes,
+                            &sandboxes,
+                        ))
+                    }
+                    ComposeCmd::Run {
+                        yes,
+                        sandbox,
+                        command,
+                    } => {
+                        let secrets = match context::resolve_secrets_client(&conn) {
+                            Ok(c) => c,
+                            Err(e) => return done(Err(e)),
+                        };
+                        code(l::compose_run(
+                            &engine,
+                            &secrets,
+                            &opts.files,
+                            &opts.profiles,
+                            &opts.args,
+                            opts.no_user_base,
+                            yes,
+                            sandbox.as_deref(),
+                            &command,
+                        ))
+                    }
+                    ComposeCmd::Pull {
+                        ignore_pull_failures,
+                        sandboxes,
+                    } => done(l::compose_pull(
+                        &engine,
+                        &opts.files,
+                        &opts.profiles,
+                        &opts.args,
+                        opts.no_user_base,
+                        ignore_pull_failures,
+                        &sandboxes,
+                    )),
+                    ComposeCmd::Down { rm, sandboxes } => done(l::compose_down(
+                        &engine,
+                        &opts.files,
+                        &opts.profiles,
+                        &opts.args,
+                        opts.no_user_base,
+                        rm,
+                        &sandboxes,
+                    )),
+                    ComposeCmd::Ps => done(l::compose_ps(
+                        &engine,
+                        &opts.files,
+                        &opts.profiles,
+                        &opts.args,
+                        opts.no_user_base,
+                    )),
+                    ComposeCmd::Plan | ComposeCmd::Check | ComposeCmd::Config { .. } => {
+                        unreachable!()
+                    }
+                },
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
@@ -1245,7 +1206,6 @@ fn check(
                 .push(Rule::new(action, d, Origin::Local).map_err(|e| format!("{d}: {e}"))?);
         }
     }
-    // Reuse the destination parser so `host`, `host:port` and `[v6]:port` all work.
     let dest: Destination = target.parse().map_err(|e| format!("{target}: {e}"))?;
     let port = dest.port.unwrap_or(443);
     let host = dest.to_string();
@@ -1268,7 +1228,7 @@ fn check(
     })
 }
 
-fn kit_validate(files: &[std::path::PathBuf]) -> ExitCode {
+fn kit_validate(files: &[PathBuf]) -> ExitCode {
     let mut failed = false;
     for f in files {
         let result = std::fs::read_to_string(f)
@@ -1321,7 +1281,7 @@ fn load_env_spec(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    let dir = state::plain_path(&std::fs::canonicalize(dir).map_err(|e| e.to_string())?)
+    let dir = sys::plain_path(&std::fs::canonicalize(dir).map_err(|e| e.to_string())?)
         .to_string_lossy()
         .into_owned();
     let args = compose::parse_kv_args(env_args, "--env-arg")?;
@@ -1337,10 +1297,22 @@ fn load_env_spec(
     .map_err(|e| e.to_string())
 }
 
-fn env_check(file: &std::path::Path, env_args: &[String], no_user_base: bool) -> ExitCode {
+fn try_list_secrets(conn: &context::ConnectionArgs) -> Option<Vec<osbx_api::types::SecretMeta>> {
+    context::resolve_secrets_client(conn)
+        .ok()
+        .and_then(|c| c.list().ok())
+}
+
+fn env_check(
+    conn: &context::ConnectionArgs,
+    file: &std::path::Path,
+    env_args: &[String],
+    no_user_base: bool,
+) -> ExitCode {
     match load_env_spec(file, env_args, no_user_base) {
         Ok(project) => {
-            print!("{}", compose::format_plan(&project, &[]));
+            let stored = try_list_secrets(conn);
+            print!("{}", compose::format_plan(&project, &[], stored.as_deref()));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1369,10 +1341,14 @@ fn env_config(
     }
 }
 
-fn compose_plan(opts: &ComposeGlobalArgs) -> ExitCode {
+fn compose_plan(conn: &context::ConnectionArgs, opts: &ComposeGlobalArgs) -> ExitCode {
     match compose::load(&opts.files, &opts.args, opts.no_user_base) {
         Ok(loaded) => {
-            print!("{}", compose::format_plan(&loaded.project, &opts.profiles));
+            let stored = try_list_secrets(conn);
+            print!(
+                "{}",
+                compose::format_plan(&loaded.project, &opts.profiles, stored.as_deref())
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1397,73 +1373,13 @@ fn compose_config(opts: &ComposeGlobalArgs, json: bool) -> ExitCode {
     }
 }
 
-fn vmm_probe(run_guest: bool, require_nested: bool) -> ExitCode {
-    if osbx_vmm::report_probe(run_guest, require_nested) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
 
-#[cfg(any(target_os = "linux", windows))]
-fn vmm_boot(
-    kernel: std::path::PathBuf,
-    initrd: Option<std::path::PathBuf>,
-    append: &str,
-    mem: usize,
-    timeout: u64,
-    interactive: bool,
-) -> ExitCode {
-    // ASSUMPTION: no ACPI/MP tables are provided yet, so the guest runs on the legacy PIC and
-    // is told not to probe PCI/ACPI; reboot=k makes `reboot -f` use the keyboard-controller reset.
-    let mut cmdline = String::from(
-        "console=ttyS0 earlyprintk=serial,ttyS0 reboot=k panic=1 acpi=off pci=off nokaslr tsc=reliable i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd",
-    );
-    if interactive {
-        cmdline += " osbx.mode=shell";
+    #[test]
+    fn cli_command_tree_is_valid() {
+        Cli::command().debug_assert();
     }
-    if !append.is_empty() {
-        cmdline.push(' ');
-        cmdline.push_str(append);
-    }
-    let cfg = osbx_vmm::BootConfig {
-        kernel,
-        initrd,
-        cmdline,
-        mem_mib: mem,
-        cpus: 1,
-        timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
-        echo: true,
-        stdin: interactive,
-        disks: vec![],
-        vsock_cid: None,
-        shares: vec![],
-    };
-    match osbx_vmm::boot_linux(&cfg) {
-        Ok(out) => {
-            eprintln!("\n[osbx] guest ended: {:?}", out.exit);
-            if out.exit == osbx_vmm::ExitReason::GuestReset {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn vmm_boot(
-    _: std::path::PathBuf,
-    _: Option<std::path::PathBuf>,
-    _: &str,
-    _: usize,
-    _: u64,
-    _: bool,
-) -> ExitCode {
-    eprintln!("error: booting guests needs a Linux (KVM) or Windows (WHP) host");
-    ExitCode::from(1)
 }

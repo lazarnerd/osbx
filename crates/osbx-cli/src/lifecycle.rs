@@ -1,26 +1,23 @@
-//! Sandbox lifecycle commands (Linux/KVM and Windows/WHP hosts).
+//! Thin-client sandbox, policy, secret, Windows, and compose/env orchestration over
+//! [`osbx_api::EngineClient`] and [`osbx_api::SecretsClient`].
 
 use crate::client::{self, Attach};
-use crate::state::{
-    GuestOs, Launch, Record, StoredPolicy, StoredRule, StoredShare, Workspace, WorkspaceMode,
-    assets_dir, check_name, home, sandbox_dir,
+use osbx_api::types::{
+    CreateSandboxReq, GuestOsDto, NamedVolumeMountDto, PullImageItem, PullImagesReq, SandboxDetail,
+    SecretMeta, SecretScopeDto, ShareDto, UpdateSandboxReq, WindowsBuildBaseReq, WindowsBuildReq,
+    WindowsImportReq, WindowsInstallerDto, WorkspaceModeDto,
 };
-use crate::supervisor;
+use osbx_api::{EngineClient, SecretsClient};
 use osbx_proto::ExecRequest;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 /// The persistent environment file an `sbx@1` agent's bash sources (`BASH_ENV`).
 pub const SBX_ENV_FILE: &str = "/etc/sandbox-persistent.sh";
 
 /// Map an agent name to an image. A value with `/` or `:` is taken as an image reference.
-///
-/// ASSUMPTION: built-in agents other than `shell` map to Docker's published agent images under
-/// `docker.io/sbx/<agent>`; pass `--image` to use something else.
 pub fn image_for(agent: &str) -> String {
     if agent.contains('/') || agent.contains(':') {
         return agent.to_owned();
@@ -31,232 +28,8 @@ pub fn image_for(agent: &str) -> String {
     }
 }
 
-fn file_stamp(p: &Path) -> io::Result<String> {
-    let m = std::fs::metadata(p)?;
-    let t = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    Ok(format!("{}-{t}", m.len()))
-}
-
-/// Build (or reuse) the read-only base root filesystem for `image` with kit content `overlays`.
-fn base_rootfs(image: &str, overlays: &[String]) -> io::Result<PathBuf> {
-    let mut key = crate::images::image_id(image)?;
-    for o in overlays {
-        key.push('+');
-        key.push_str(&crate::images::image_id(o)?);
-    }
-    let agent = assets_dir().join("osbx-agent");
-    if !agent.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{} missing (run guest/build-assets.sh --with-osbx, set OSBX_ASSETS)",
-                agent.display()
-            ),
-        ));
-    }
-    let probe = assets_dir().join("osbx-probe");
-    // the injected binaries are part of the image, so they are part of the cache key
-    let mut stamp = file_stamp(&agent)?;
-    if probe.exists() {
-        stamp.push('-');
-        stamp.push_str(&file_stamp(&probe)?);
-    }
-    let key = format!("{key}-{stamp}");
-    // a long overlay list would make an unwieldy file name: hash it
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    let dir = home().join("images");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{h:016x}.img"));
-    if path.exists() {
-        return Ok(path);
-    }
-    eprintln!(
-        "building root filesystem from {image}{} ...",
-        if overlays.is_empty() {
-            String::new()
-        } else {
-            format!(" + {} kit layer(s)", overlays.len())
-        }
-    );
-    let tmp = path.with_extension("building");
-    let extra: Vec<&Path> = if probe.exists() {
-        vec![probe.as_path()]
-    } else {
-        vec![]
-    };
-    crate::images::build_base(image, overlays, &tmp, &agent, &extra)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
-}
-
-fn template_dir() -> PathBuf {
-    home().join("templates")
-}
-
-/// `osbx save NAME TEMPLATE`: capture a stopped sandbox's root disk (and launch settings) as a
-/// template for `create --template`. The workspace, kits and secrets are not part of it.
-pub fn save(name: &str, template: &str) -> io::Result<()> {
-    check_name(template).map_err(io::Error::other)?;
-    let rec = Record::load(name)?;
-    if supervisor::is_running(name) {
-        return Err(io::Error::other(format!(
-            "stop {name} first: a template is taken from a consistent disk"
-        )));
-    }
-    let dir = template_dir();
-    std::fs::create_dir_all(&dir)?;
-    osbx_vmm::disk::copy_sparse(
-        &sandbox_dir(name).join("root.img"),
-        &dir.join(format!("{template}.img")),
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("copying the disk failed: {e}")))?;
-    let meta = json!({"from": name, "image": rec.image, "launch": rec.launch});
-    crate::state::write_atomic(
-        &dir.join(format!("{template}.json")),
-        meta.to_string().as_bytes(),
-    )
-}
-
-/// `osbx templates`: list saved templates.
-pub fn templates() -> io::Result<()> {
-    let mut names: Vec<String> = std::fs::read_dir(template_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .strip_suffix(".json")
-                .map(str::to_owned)
-        })
-        .collect();
-    names.sort();
-    for n in names {
-        let meta: Value = std::fs::read(template_dir().join(format!("{n}.json")))
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        // how Windows templates came to be: imported disk, Dockerfile build, kit layering
-        let kind = if meta["imported"].as_bool() == Some(true) {
-            " [imported]".to_owned()
-        } else if meta["derived"].as_bool() == Some(true) {
-            format!(" [kits on {}]", meta["parent"].as_str().unwrap_or("?"))
-        } else if let Some(p) = meta["parent"].as_str() {
-            format!(" [built on {p}]")
-        } else {
-            String::new()
-        };
-        println!(
-            "{n:<24} from {} ({}){kind}",
-            meta["from"].as_str().unwrap_or("?"),
-            meta["image"].as_str().unwrap_or("?")
-        );
-    }
-    Ok(())
-}
-
-/// Grow an (unattached) ext4 disk image to `mib` MiB: extend the sparse file; the guest grows the
-/// file system to match at its next boot (`resize2fs` in the initramfs, online). On hosts with
-/// e2fsprogs the file system is also grown right away (works with older guest assets too).
-/// Returns whether it grew; a smaller or equal size is left alone (shrinking is not supported).
-pub fn grow_disk(img: &Path, mib: u64) -> io::Result<bool> {
-    let want = mib << 20;
-    let have = std::fs::metadata(img)?.len();
-    if want <= have {
-        if want < have {
-            eprintln!(
-                "note: disk is {} MiB, larger than the requested {mib} MiB; disks are never shrunk",
-                have >> 20
-            );
-        }
-        return Ok(false);
-    }
-    eprintln!("growing root disk {} -> {mib} MiB ...", have >> 20);
-    osbx_vmm::disk::grow_sparse(img, want)?;
-    // e2fsck exit codes 0 and 1 mean clean / errors corrected
-    let fsck = match Command::new("e2fsck").args(["-f", "-p"]).arg(img).output() {
-        Ok(o) => o,
-        // no e2fsprogs on this host (Windows): the guest resizes at boot
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
-    };
-    if fsck.status.code().is_none_or(|c| c > 1) {
-        return Err(io::Error::other(format!(
-            "e2fsck failed before resizing: {}",
-            String::from_utf8_lossy(&fsck.stdout).trim()
-        )));
-    }
-    let rs = Command::new("resize2fs").arg(img).output()?;
-    if !rs.status.success() {
-        return Err(io::Error::other(format!(
-            "resize2fs failed: {}",
-            String::from_utf8_lossy(&rs.stderr).trim()
-        )));
-    }
-    Ok(true)
-}
-
-/// Options for `create`/`run`.
-#[derive(Debug, Clone, Default)]
-pub struct CreateOpts {
-    /// Agent or image.
-    pub agent: String,
-    /// Explicit image (overrides the agent's default).
-    pub image: Option<String>,
-    /// Sandbox name.
-    pub name: Option<String>,
-    /// Workspace directory (None with `no_workspace`).
-    pub workspace: Option<PathBuf>,
-    /// Do not mount a workspace.
-    pub no_workspace: bool,
-    /// Clone mode.
-    pub clone: bool,
-    /// Extra env `K=V`.
-    pub env: Vec<String>,
-    /// Guest RAM.
-    pub mem_mib: usize,
-    /// vCPUs.
-    pub cpus: u8,
-    /// Kits (local directories or image references).
-    pub kits: Vec<String>,
-    /// Kit arguments (`KIT.NAME=VALUE` or `NAME=VALUE`).
-    pub kit_args: Vec<String>,
-    /// Give the sandbox usable /dev/kvm (a `kvm@1` grant).
-    pub kvm: bool,
-    /// Run Docker Engine inside the sandbox.
-    pub docker: bool,
-    /// Start from a saved template instead of building from the image.
-    pub template: Option<String>,
-    /// Root disk size in MiB.
-    pub root_size_mib: Option<u64>,
-    /// Explicit guest OS override (None infers from template or defaults to Linux).
-    pub guest_os: Option<GuestOs>,
-    /// Host directories for kit host-mount paths (sandbox path -> host dir).
-    pub mounts: BTreeMap<String, PathBuf>,
-    /// Explicit guest working directory (e.g. `workspace: /workspace` in compose).
-    pub workdir: Option<String>,
-    /// Additional bind mounts / named volumes.
-    pub extra_shares: Vec<StoredShare>,
-    /// Optional per-sandbox egress firewall.
-    pub firewall: Option<osbx_spec::FirewallSpec>,
-    /// Attach an emulated CRB vTPM 2.0 device (`0xFED4_0000`, Windows UEFI guests).
-    pub vtpm: bool,
-    /// Windows file-sharing backend for the primary workspace (`auto` by default).
-    pub share_backend: osbx_spec::ShareBackend,
-    /// Optional explicit allowlist of granted credentials/subscriptions (`service[:account]`).
-    pub allowed_secrets: Option<Vec<String>>,
-    /// Deterministic fingerprint of the compiled `SandboxSpec` (for plan change detection).
-    pub spec_hash: Option<String>,
-}
-
-fn default_name(agent: &str, ws: Option<&Path>) -> String {
+/// Derive a default sandbox name from `agent` and an optional workspace path.
+pub fn default_name(agent: &str, ws: Option<&Path>) -> String {
     let base = agent
         .rsplit('/')
         .next()
@@ -282,535 +55,133 @@ fn default_name(agent: &str, ws: Option<&Path>) -> String {
         .to_owned()
 }
 
-/// Create a sandbox (does not start it). Returns its name.
-pub fn create(o: &CreateOpts) -> io::Result<String> {
-    let ws = if o.no_workspace {
-        None
+/// Client-side options for `create`/`run`.
+#[derive(Debug, Clone, Default)]
+pub struct CreateOpts {
+    /// Agent or image.
+    pub agent: String,
+    /// Explicit image override.
+    pub image: Option<String>,
+    /// Sandbox name.
+    pub name: Option<String>,
+    /// Workspace directory (None with `no_workspace`).
+    pub workspace: Option<PathBuf>,
+    /// Do not mount a workspace.
+    pub no_workspace: bool,
+    /// Clone mode.
+    pub clone: bool,
+    /// Extra env `K=V`.
+    pub env: Vec<String>,
+    /// Guest RAM in MiB.
+    pub mem_mib: usize,
+    /// vCPUs.
+    pub cpus: u8,
+    /// Kit sources.
+    pub kits: Vec<String>,
+    /// Kit args.
+    pub kit_args: Vec<String>,
+    /// Grant `kvm@1`.
+    pub kvm: bool,
+    /// Run Docker Engine inside the sandbox.
+    pub docker: bool,
+    /// Saved template name.
+    pub template: Option<String>,
+    /// Root disk size in MiB.
+    pub root_size_mib: Option<u64>,
+    /// Explicit guest OS override.
+    pub guest_os: Option<GuestOsDto>,
+    /// Host directories for kit host-mount paths (guest path -> host dir).
+    pub mounts: BTreeMap<String, String>,
+    /// Explicit guest working directory.
+    pub workdir: Option<String>,
+    /// Extra host bind shares.
+    pub extra_shares: Vec<ShareDto>,
+    /// Engine-managed named volumes.
+    pub named_volumes: Vec<NamedVolumeMountDto>,
+    /// Optional per-sandbox egress firewall.
+    pub firewall: Option<osbx_spec::FirewallSpec>,
+    /// Attach vTPM 2.0.
+    pub vtpm: bool,
+    /// Windows file-sharing backend for primary workspace.
+    pub share_backend: osbx_spec::ShareBackend,
+    /// Optional explicit credential allowlist.
+    pub allowed_secrets: Option<Vec<String>>,
+    /// Deterministic compiled spec hash.
+    pub spec_hash: Option<String>,
+    /// Optional pull policy.
+    pub pull_policy: Option<osbx_spec::PullPolicy>,
+}
+
+fn build_create_req(o: &CreateOpts, is_remote: bool) -> io::Result<(String, CreateSandboxReq)> {
+    let (no_workspace, ws_path) = if o.no_workspace {
+        (true, None)
+    } else if is_remote {
+        // Remote engines default to mountless unless the caller explicitly passed a remote path.
+        match &o.workspace {
+            Some(p) => (false, Some(p.clone())),
+            None => (true, None),
+        }
     } else {
-        let p = match &o.workspace {
+        let raw = match &o.workspace {
             Some(p) => p.clone(),
             None => std::env::current_dir()?,
         };
-        Some(crate::state::plain_path(
-            &std::fs::canonicalize(&p)
-                .map_err(|e| io::Error::new(e.kind(), format!("workspace {}: {e}", p.display())))?,
-        ))
+        let canon =
+            crate::sys::plain_path(&std::fs::canonicalize(&raw).map_err(|e| {
+                io::Error::new(e.kind(), format!("workspace {}: {e}", raw.display()))
+            })?);
+        (false, Some(canon))
     };
-    if o.clone && ws.as_ref().is_none_or(|w| !w.join(".git").exists()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--clone needs a workspace that is a git repository",
-        ));
-    }
+
     let name = o
         .name
         .clone()
-        .unwrap_or_else(|| default_name(&o.agent, ws.as_deref()));
-    check_name(&name).map_err(io::Error::other)?;
-    if sandbox_dir(&name).join("sandbox.json").exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("sandbox {name:?} already exists"),
-        ));
-    }
-    // the guest OS decides how kits load (Windows kits are windows/amd64 images)
-    let windows = match o.guest_os {
-        Some(g) => g == GuestOs::Windows,
-        None => o
-            .template
-            .as_deref()
-            .is_some_and(|t| crate::wintpl::Template::load(t).is_ok_and(|t| t.is_windows())),
-    };
-    // kits: load and validate, compose, select capabilities against this host
-    let supplied_args = crate::kits::SuppliedKitArgs::parse(&o.kit_args)?;
-    let mut kits = Vec::with_capacity(o.kits.len());
-    let mut used_unscoped = std::collections::BTreeSet::new();
-    for k in &o.kits {
-        let (rec, used) = crate::kits::load_for(k, &supplied_args, windows)?;
-        used_unscoped.extend(used);
-        kits.push(rec);
-    }
-    if o.kvm {
-        kits.push(crate::kits::KitRecord {
-            source: "--kvm".into(),
-            handle: "osbx-kvm".into(),
-            kind: "mixin".into(),
-            descriptor: "schemaVersion: \"3\"\nkind: mixin\ncapabilities:\n  - type: com.docker.sandbox/kvm@1\n".into(),
-            image: None,
-            granted: vec![],
-            skipped: vec![],
-            env: BTreeMap::new(),
-            platform: None,
-            recipe: None,
-        });
-    }
-    // an agent image that is itself a workload kit (sbx/claude, ...) is composed as one
-    if o.image.is_none()
-        && o.template.is_none()
-        && !windows
-        && !kits.iter().any(|k| k.kind == "workload")
-        && let Some((w, used)) =
-            crate::kits::workload_for_image(&image_for(&o.agent), &supplied_args)?
-    {
-        used_unscoped.extend(used);
-        kits.insert(0, w);
-    }
-    for handle in supplied_args.by_kit.keys() {
-        if !kits.iter().any(|k| &k.handle == handle) {
-            return Err(io::Error::other(format!(
-                "--kit-arg: no kit with handle {handle:?} in this sandbox"
-            )));
-        }
-    }
-    for name in supplied_args.unscoped.keys() {
-        if !used_unscoped.contains(name) {
-            return Err(io::Error::other(format!(
-                "--kit-arg {name:?}: no kit declares this argument"
-            )));
-        }
-    }
-    let kvm_available = osbx_vmm::probe().nested_ready();
-    let ssh_agent_available = crate::kits::host_ssh_auth_sock().is_some();
-    crate::kits::plan(&mut kits, kvm_available, ssh_agent_available)?;
-    if let Some(bindings) = crate::state::load_bindings()? {
-        crate::kits::check_credential_bindings(&kits, &bindings).map_err(io::Error::other)?;
-    }
-    let kit_res = crate::kits::resources(&kits);
-    let mem_mib = kit_res.mem_mib.map_or(o.mem_mib, |m| o.mem_mib.max(m));
-    let cpus = kit_res.cpus.map_or(o.cpus, |c| o.cpus.max(c));
-    for k in &kits {
-        eprintln!("kit {}", crate::kits::describe(k));
-    }
-    // Windows: a workload kit's recipe builds its template, and kit image content is layered
-    // onto the template as a derived template (cached by content)
-    let template = if windows {
-        let t = windows_kit_template(o.template.as_deref(), &kits, mem_mib, cpus)?;
-        Some(t)
-    } else {
-        o.template.clone()
-    };
-    // a workload kit is the root filesystem; mixin images are layered on top
-    let workload_image = kits
-        .iter()
-        .find(|k| k.kind == "workload")
-        .and_then(|k| k.image.clone());
-    let image = o
-        .image
-        .clone()
-        .or(workload_image)
-        .unwrap_or_else(|| image_for(&o.agent));
-    let overlays: Vec<String> = kits
-        .iter()
-        .filter(|k| k.kind == "mixin")
-        .filter_map(|k| k.image.clone())
-        .collect();
-    let mut disk_bus = None;
-    let (image, base, launch, guest_os, template_vars, is_qcow2_tpl, template_vtpm) =
-        match &template {
-            Some(t) => {
-                let meta: Value = serde_json::from_slice(
-                    &std::fs::read(template_dir().join(format!("{t}.json"))).map_err(|e| {
-                        io::Error::new(e.kind(), format!("no template {t:?} ({e})"))
-                    })?,
-                )
-                .map_err(io::Error::other)?;
-                if !overlays.is_empty() && !windows {
-                    return Err(io::Error::other(
-                        "--template cannot be combined with kits that add content",
-                    ));
-                }
-                disk_bus = meta["disk_bus"].as_str().map(str::to_owned);
-                let tpl_os = match meta["guest_os"].as_str() {
-                    Some("windows") => GuestOs::Windows,
-                    _ => GuestOs::Linux,
-                };
-                let guest_os = o.guest_os.unwrap_or(tpl_os);
-                let is_qcow2 = meta["disk_format"].as_str() == Some("qcow2")
-                    || template_dir().join(format!("{t}.qcow2")).exists();
-                let disk = if is_qcow2 {
-                    template_dir().join(format!("{t}.qcow2"))
-                } else {
-                    template_dir().join(format!("{t}.img"))
-                };
-                let vars = template_dir().join(format!("{t}.vars.fd"));
-                let launch: Launch =
-                    serde_json::from_value(meta["launch"].clone()).map_err(io::Error::other)?;
-                let tpl_vtpm = meta["vtpm"].as_bool().unwrap_or(false);
-                (
-                    meta["image"].as_str().unwrap_or(&image).to_owned(),
-                    disk,
-                    launch,
-                    guest_os,
-                    vars.exists().then_some(vars),
-                    is_qcow2,
-                    tpl_vtpm,
-                )
-            }
-            None => {
-                if o.guest_os == Some(GuestOs::Windows) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Windows sandboxes require --template <name> (build one with `osbx windows build-base`)",
-                    ));
-                }
-                let base = base_rootfs(&image, &overlays)?;
-                let launch = crate::images::launch_of(&image)?;
-                (image, base, launch, GuestOs::Linux, None, false, false)
-            }
-        };
-    let dir = sandbox_dir(&name);
-    std::fs::create_dir_all(&dir)?;
-    if is_qcow2_tpl {
-        // Instant CoW QCOW2 overlay pointing at the immutable template disk.
-        osbx_vmm::qcow2::create_overlay(&dir.join("root.qcow2"), &base).map_err(|e| {
-            io::Error::new(e.kind(), format!("creating CoW disk overlay failed: {e}"))
-        })?;
-    } else {
-        osbx_vmm::disk::copy_sparse(&base, &dir.join("root.img")).map_err(|e| {
-            io::Error::new(e.kind(), format!("copying the root filesystem failed: {e}"))
-        })?;
-        if let Some(mib) = o.root_size_mib {
-            grow_disk(&dir.join("root.img"), mib)?;
-        }
-    }
-    if guest_os == GuestOs::Windows {
-        let vars_dst = dir.join("ovmf_vars.fd");
-        if let Some(vars_src) = template_vars {
-            std::fs::copy(&vars_src, &vars_dst)?;
-        } else {
-            let (_, default_vars) = crate::windows::find_ovmf(None, None)?;
-            std::fs::copy(&default_vars, &vars_dst)?;
-        }
-    }
-    let mem_mib = if guest_os == GuestOs::Windows && mem_mib < 4096 {
-        4096
-    } else {
-        mem_mib
-    };
-    if o.clone
-        && let Some(repo) = &ws
-    {
-        make_clone(&name, repo)?;
-    }
-    let (cert, key) = osbx_proxy::Ca::generate_pem(&format!("osbx sandbox {name}"))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    std::fs::write(dir.join("ca.pem"), cert)?;
-    crate::sys::write_private(&dir.join("ca.key"), key.as_bytes())?;
-    let env: BTreeMap<String, String> = o
-        .env
-        .iter()
-        .map(|kv| {
-            kv.split_once('=')
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .ok_or_else(|| io::Error::other(format!("-e {kv:?}: expected KEY=VALUE")))
-        })
-        .collect::<io::Result<_>>()?;
-    Record {
-        name: name.clone(),
-        guest_os,
+        .unwrap_or_else(|| default_name(&o.agent, ws_path.as_deref()));
+
+    let req = CreateSandboxReq {
         agent: o.agent.clone(),
-        image,
-        workspace: ws.map(|host| Workspace {
-            host,
-            mode: if o.clone {
-                WorkspaceMode::Clone
-            } else {
-                WorkspaceMode::Direct
-            },
-            backend: o.share_backend,
-        }),
-        env,
-        mem_mib,
-        cpus,
-        root_size_mib: o.root_size_mib,
-        kits,
+        image: o.image.clone(),
+        name: Some(name.clone()),
+        workspace: ws_path.map(|p| p.to_string_lossy().into_owned()),
+        no_workspace,
+        clone: o.clone,
+        env: o.env.clone(),
+        mem_mib: o.mem_mib,
+        cpus: o.cpus,
+        kits: o.kits.clone(),
+        kit_args: o.kit_args.clone(),
+        kvm: o.kvm,
         docker: o.docker,
+        template: o.template.clone(),
+        root_size_mib: o.root_size_mib,
+        guest_os: o.guest_os,
         mounts: o.mounts.clone(),
         workdir: o.workdir.clone(),
         extra_shares: o.extra_shares.clone(),
+        named_volumes: o.named_volumes.clone(),
         firewall: o.firewall.clone(),
-        vtpm: o.vtpm || template_vtpm,
-        disk_bus,
+        vtpm: o.vtpm,
+        share_backend: o.share_backend,
         allowed_secrets: o.allowed_secrets.clone(),
         spec_hash: o.spec_hash.clone(),
-        launch,
-        created: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    }
-    .save()?;
-    Ok(name)
-}
-
-/// The template a Windows sandbox boots: `--template` (or the template a workload kit's
-/// Dockerfile recipe builds), with the content of kit images layered on as a derived template.
-fn windows_kit_template(
-    template: Option<&str>,
-    kits: &[crate::kits::KitRecord],
-    mem_mib: usize,
-    cpus: u8,
-) -> io::Result<String> {
-    let workload = kits.iter().find(|k| k.kind == "workload");
-    let mut base = match workload.and_then(|k| k.recipe.as_deref()) {
-        Some(recipe) => {
-            let k = workload.unwrap();
-            build_kit_recipe(k, Path::new(recipe), template, kits, mem_mib, cpus)?
-        }
-        None => template.map(str::to_owned).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Windows sandboxes require --template <name> (build one with `osbx windows build-base`, import your own with `osbx windows import`) or a Windows workload kit with a Dockerfile recipe",
-            )
-        })?,
+        pull_policy: o.pull_policy,
     };
-    // content: the workload kit's image first, then mixins, in kit order
-    let mut images: Vec<String> = Vec::new();
-    for k in kits.iter().filter(|k| k.kind == "workload") {
-        images.extend(k.image.clone());
-    }
-    for k in kits.iter().filter(|k| k.kind == "mixin") {
-        images.extend(k.image.clone());
-    }
-    if !images.is_empty() {
-        base = crate::wintpl::with_kit_layers(&base, &images)?;
-    }
-    Ok(base)
+    Ok((name, req))
 }
 
-/// Build (or reuse) the template of a Windows workload kit's Dockerfile recipe. The template is
-/// named after the recipe's content, so an unchanged recipe is reused without booting.
-fn build_kit_recipe(
-    kit: &crate::kits::KitRecord,
-    dockerfile: &Path,
-    base: Option<&str>,
-    kits: &[crate::kits::KitRecord],
-    mem_mib: usize,
-    cpus: u8,
-) -> io::Result<String> {
-    // local kits build in their directory (also for an inline `build:` recipe); image kits in
-    // their extracted `recipe/` directory
-    let context = match std::fs::canonicalize(&kit.source) {
-        Ok(d) if d.is_dir() => d,
-        _ => dockerfile.parent().unwrap_or(Path::new(".")).to_path_buf(),
-    };
-    // a cheap fingerprint of the build context: paths, sizes and modification times
-    let mut fp = vec![kit.source.clone(), base.unwrap_or("").to_owned()];
-    fp.push(std::fs::read_to_string(dockerfile)?);
-    let mut stack = vec![context.clone()];
-    while let Some(d) = stack.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&d)?.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let Ok(m) = e.metadata() else { continue };
-            if m.is_dir() {
-                stack.push(e.path());
-            } else {
-                let mtime = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                fp.push(format!("{}:{}:{mtime}", e.path().display(), m.len()));
-            }
-        }
-    }
-    if let Some(b) = base {
-        fp.push(crate::wintpl::Template::load(b)?.stamp()?);
-    }
-    let refs: Vec<&str> = fp.iter().map(String::as_str).collect();
-    let key = crate::wintpl::digest(&refs);
-    let name = format!("kit-{}-{key}", kit.handle);
-    if crate::wintpl::Template::exists(&name) {
-        eprintln!("kit {}: template {name} is up to date", kit.handle);
-        return Ok(name);
-    }
-    // the build may reach what the kit's network policy allows at install time
-    let mut rules = Vec::new();
-    for r in crate::kits::network_rules(kits) {
-        if r.phase == "install" || r.phase == "runtime" {
-            let action = if r.allow {
-                osbx_policy::Action::Allow
-            } else {
-                osbx_policy::Action::Deny
-            };
-            let mut rule =
-                osbx_policy::Rule::new(action, &r.dest, osbx_policy::Origin::Kit(r.kit.clone()))
-                    .map_err(|e| io::Error::other(format!("kit {}: {}: {e}", r.kit, r.dest)))?;
-            rule.http = r.http;
-            rules.push(rule);
-        }
-    }
-    eprintln!(
-        "kit {}: building its Windows template from {}",
-        kit.handle,
-        dockerfile.display()
-    );
-    let mut meta = serde_json::Map::new();
-    meta.insert("kit".into(), Value::String(kit.source.clone()));
-    crate::winbuild::build(&crate::winbuild::BuildOpts {
-        dockerfile: dockerfile.to_path_buf(),
-        context,
-        name: name.clone(),
-        base: base.map(str::to_owned),
-        rules,
-        mem_mib: mem_mib.max(4096),
-        cpus,
-        meta,
-        ..Default::default()
-    })?;
-    Ok(name)
-}
-
-/// Clone mode: a private clone of the host repository in the sandbox's directory (shared into the
-/// guest at the workspace path), plus a `sandbox-<name>` remote on the host repository so the
-/// agent's commits can be fetched (`git fetch sandbox-<name>`).
-fn make_clone(name: &str, repo: &Path) -> io::Result<()> {
-    let clone = sandbox_dir(name).join("clone");
-    let git = |args: &[&std::ffi::OsStr]| -> io::Result<()> {
-        let out = Command::new("git").args(args).output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "git {:?}: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
-        }
-    };
-    std::fs::create_dir_all(sandbox_dir(name))?;
-    git(&[
-        "clone".as_ref(),
-        "-q".as_ref(),
-        "--no-hardlinks".as_ref(),
-        repo.as_os_str(),
-        clone.as_os_str(),
-    ])?;
-    let remote = format!("sandbox-{name}");
-    let _ = git(&[
-        "-C".as_ref(),
-        repo.as_os_str(),
-        "remote".as_ref(),
-        "remove".as_ref(),
-        remote.as_ref(),
-    ]);
-    git(&[
-        "-C".as_ref(),
-        repo.as_os_str(),
-        "remote".as_ref(),
-        "add".as_ref(),
-        remote.as_ref(),
-        clone.as_os_str(),
-    ])
-}
-
-/// Start the supervisor for `name` and wait until the sandbox is ready.
-pub fn start(name: &str) -> io::Result<()> {
-    Record::load(name)?;
-    if supervisor::is_running(name) {
-        return Ok(());
-    }
-    let dir = sandbox_dir(name);
-    let log = std::fs::File::create(dir.join("supervisor.log"))?;
-    let mut child = {
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("__supervise")
-            .arg(name)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        crate::sys::detach(&mut cmd); // not killed by Ctrl-C in this terminal
-        cmd.spawn()?
-    };
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        if supervisor::is_running(name) {
-            return Ok(());
-        }
-        if let Some(status) = child.try_wait()? {
-            let log = std::fs::read_to_string(dir.join("supervisor.log")).unwrap_or_default();
-            let tail: Vec<&str> = log.lines().rev().take(25).collect();
-            return Err(io::Error::other(format!(
-                "sandbox {name} failed to start ({status}):\n{}",
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-            )));
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("sandbox {name} did not become ready"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// Stop a running sandbox (state is kept).
-pub fn stop(name: &str) -> io::Result<()> {
-    Record::load(name)?;
-    if !supervisor::is_running(name) {
-        return Ok(());
-    }
-    supervisor::request(name, json!({"op": "stop"}))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while crate::state::control_socket(name).exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Ok(())
-}
-
-/// Delete a sandbox and everything in its directory (the workspace on the host is untouched,
-/// except that clone mode's `sandbox-<name>` remote is removed from it).
-pub fn rm(name: &str, force: bool) -> io::Result<()> {
-    let rec = Record::load(name)?;
-    if supervisor::is_running(name) {
-        if !force {
-            return Err(io::Error::other(format!(
-                "sandbox {name} is running (stop it or use --force)"
-            )));
-        }
-        stop(name)?;
-    }
-    if let Some(ws) = rec.workspace.filter(|w| w.mode == WorkspaceMode::Clone) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&ws.host)
-            .args(["remote", "remove", &format!("sandbox-{name}")])
-            .output();
-    }
-    std::fs::remove_dir_all(sandbox_dir(name))
-}
-
-/// The command `run`/attach executes, and how.
-pub fn agent_request(rec: &Record, extra: &[String]) -> ExecRequest {
+/// Build the [`ExecRequest`] used by `run` / `compose up` / `env run` to attach to a sandbox.
+pub fn agent_request(detail: &SandboxDetail, extra: &[String], is_tty: bool) -> ExecRequest {
     let argv = if extra.is_empty() {
-        let mut a = rec.launch.argv.clone();
-        // the workload kit's interactive tail applies to terminal sessions
-        if client::is_tty(0)
-            && let Some(tail) = crate::kits::interactive_tail(&rec.kits)
-        {
-            a.extend(tail);
+        let mut a = detail.launch.argv.clone();
+        if is_tty && let Some(tail) = &detail.interactive_tail {
+            a.extend(tail.iter().cloned());
         }
         a
     } else {
         extra.to_vec()
     };
-    let cwd = if let Some(wd) = &rec.workdir {
-        Some(wd.clone())
-    } else if rec.guest_os == GuestOs::Windows {
-        // The host path means nothing inside a Windows guest (CreateProcess fails with
-        // ERROR_DIRECTORY); osbx-agent.exe defaults to C:\workspace when it is mounted.
-        None
-    } else {
-        match &rec.workspace {
-            Some(w) => Some(crate::state::guest_path(&w.host)),
-            None if !rec.launch.workdir.is_empty() => Some(rec.launch.workdir.clone()),
-            None => None,
-        }
-    };
-    // sbx@1: the host launches the agent under bash so the persistent environment file is sourced
-    let (argv, env) = if crate::kits::sbx_platform(&rec.kits) {
+    let cwd = detail.default_cwd.clone();
+    let (argv, env) = if detail.sbx_platform {
         let mut wrapped = vec![
             "/bin/bash".to_owned(),
             "-c".to_owned(),
@@ -828,128 +199,133 @@ pub fn agent_request(rec: &Record, extra: &[String]) -> ExecRequest {
     ExecRequest {
         argv,
         env,
-        user: (!rec.launch.user.is_empty()).then(|| rec.launch.user.clone()),
+        user: (!detail.launch.user.is_empty()).then(|| detail.launch.user.clone()),
         cwd,
         ..Default::default()
     }
 }
 
+/// `osbx create`.
+pub fn create(engine: &EngineClient, o: &CreateOpts) -> io::Result<String> {
+    let (_, req) = build_create_req(o, engine.is_remote())?;
+    let resp = engine.create_sandbox(&req, |line| eprintln!("{line}"))?;
+    Ok(resp.name)
+}
+
+/// `osbx start`.
+pub fn start(engine: &EngineClient, name: &str) -> io::Result<()> {
+    engine.start_sandbox(name, |line| eprintln!("{line}"))
+}
+
+/// `osbx stop`.
+pub fn stop(engine: &EngineClient, name: &str) -> io::Result<()> {
+    engine.stop_sandbox(name)
+}
+
+/// `osbx rm`.
+pub fn rm(engine: &EngineClient, name: &str, force: bool) -> io::Result<()> {
+    engine.remove_sandbox(name, force)
+}
+
 /// `osbx run`: create if needed, start if needed, attach to the agent.
-pub fn run(o: &CreateOpts, args: &[String]) -> io::Result<i32> {
-    let name = match &o.name {
-        Some(n) if sandbox_dir(n).join("sandbox.json").exists() => n.clone(),
-        _ => {
-            let ws = if o.no_workspace {
-                None
-            } else {
-                Some(o.workspace.clone().map_or_else(std::env::current_dir, Ok)?)
-            };
-            let n = o.name.clone().unwrap_or_else(|| {
-                default_name(
-                    &o.agent,
-                    ws.as_deref()
-                        .and_then(|p| std::fs::canonicalize(p).ok())
-                        .as_deref(),
-                )
-            });
-            if sandbox_dir(&n).join("sandbox.json").exists() {
-                n
-            } else {
-                create(&CreateOpts {
-                    name: Some(n),
-                    ..o.clone()
-                })?
-            }
-        }
-    };
-    start(&name)?;
-    let rec = Record::load(&name)?;
+pub fn run(engine: &EngineClient, o: &CreateOpts, args: &[String]) -> io::Result<i32> {
+    let (name, req) = build_create_req(o, engine.is_remote())?;
+    if engine.get_sandbox(&name)?.is_none() {
+        engine.create_sandbox(&req, |line| eprintln!("{line}"))?;
+    }
+    start(engine, &name)?;
+    let detail = engine.get_sandbox(&name)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no sandbox named {name:?}"),
+        )
+    })?;
     let tty = client::is_tty(0) && client::is_tty(1);
     client::exec(
+        engine,
         &name,
-        agent_request(&rec, args),
+        agent_request(&detail, args, client::is_tty(0)),
         Attach { stdin: true, tty },
     )
 }
 
 /// `osbx ls`.
-pub fn ls() -> io::Result<()> {
+pub fn ls(engine: &EngineClient) -> io::Result<()> {
     println!("{:<24} {:<10} {:<8} WORKSPACE", "NAME", "AGENT", "STATUS");
-    for r in Record::all() {
-        let status = if supervisor::is_running(&r.name) {
-            "running"
-        } else {
-            "stopped"
-        };
+    for r in engine.list_sandboxes()? {
         let ws = r.workspace.as_ref().map_or("-".to_owned(), |w| {
-            let mode = format!("{:?}", w.mode).to_lowercase();
-            format!("{} ({mode})", w.host.display())
+            let mode = match w.mode {
+                WorkspaceModeDto::Direct => "direct",
+                WorkspaceModeDto::Clone => "clone",
+            };
+            format!("{} ({mode})", w.host)
         });
-        println!("{:<24} {:<10} {:<8} {}", r.name, r.agent, status, ws);
+        println!("{:<24} {:<10} {:<8} {}", r.name, r.agent, r.status, ws);
     }
     Ok(())
 }
 
-/// `osbx ports NAME [--publish SPEC]`. SPEC: `[IP:]HOST:GUEST` or `GUEST` (host port picked).
-pub fn ports(name: &str, publish: Option<&str>) -> io::Result<()> {
+/// `osbx ports NAME [--publish SPEC]`.
+pub fn ports(engine: &EngineClient, name: &str, publish: Option<&str>) -> io::Result<()> {
     if let Some(spec) = publish {
         let parts: Vec<&str> = spec.split(':').collect();
         let (host, guest) = match parts.as_slice() {
             [g] => ("127.0.0.1:0".to_owned(), *g),
             [h, g] => (format!("127.0.0.1:{h}"), *g),
             [ip, h, g] => (format!("{ip}:{h}"), *g),
-            _ => return Err(io::Error::other("port spec: [IP:]HOST:GUEST or GUEST")),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "port spec: [IP:]HOST:GUEST or GUEST",
+                ));
+            }
         };
-        let guest: u16 = guest
-            .parse()
-            .map_err(|_| io::Error::other("guest port must be a number"))?;
-        let v = supervisor::request(name, json!({"op": "publish", "host": host, "guest": guest}))?;
-        println!(
-            "{} -> sandbox port {}",
-            v["host"].as_str().unwrap_or("?"),
-            guest
-        );
+        let guest: u16 = guest.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "guest port must be a number")
+        })?;
+        let p = engine.publish_port(name, &host, guest)?;
+        println!("{} -> sandbox port {}", p.host, p.guest);
         return Ok(());
     }
-    let v = supervisor::request(name, json!({"op": "status"}))?;
-    for p in v["ports"].as_array().into_iter().flatten() {
-        println!(
-            "{} -> sandbox port {}",
-            p["host"].as_str().unwrap_or("?"),
-            p["guest"]
-        );
+    for p in engine.list_ports(name)? {
+        println!("{} -> sandbox port {}", p.host, p.guest);
     }
     Ok(())
 }
 
-/// `osbx logs NAME`: the guest console.
-pub fn logs(name: &str) -> io::Result<()> {
-    Record::load(name)?;
-    let text = match supervisor::request(name, json!({"op": "console"})) {
-        Ok(v) => v["console"].as_str().unwrap_or("").to_owned(),
-        Err(_) => {
-            std::fs::read_to_string(sandbox_dir(name).join("console.log")).unwrap_or_default()
-        }
-    };
-    print!("{text}");
+/// `osbx logs NAME`.
+pub fn logs(engine: &EngineClient, name: &str) -> io::Result<()> {
+    print!("{}", engine.logs(name)?);
     Ok(())
 }
 
-// ---- persistent policy -----------------------------------------------------------------
-
-fn reload_all() {
-    for r in Record::all() {
-        if supervisor::is_running(&r.name)
-            && let Err(e) = supervisor::request(&r.name, json!({"op": "reload-policy"}))
-        {
-            eprintln!("warning: {}: policy not reloaded: {e}", r.name);
-        }
-    }
+/// `osbx save NAME TEMPLATE`.
+pub fn save(engine: &EngineClient, name: &str, template: &str) -> io::Result<()> {
+    engine.save_template(name, template)
 }
+
+/// `osbx templates`.
+pub fn templates(engine: &EngineClient) -> io::Result<()> {
+    for t in engine.list_templates()? {
+        let kind = if t.imported {
+            " [imported]".to_owned()
+        } else if t.derived {
+            format!(" [kits on {}]", t.parent.as_deref().unwrap_or("?"))
+        } else if let Some(p) = &t.parent {
+            format!(" [built on {p}]")
+        } else {
+            String::new()
+        };
+        println!("{:<24} from {} ({}){kind}", t.name, t.from, t.image);
+    }
+    Ok(())
+}
+
+// ---- Policy ----------------------------------------------------------------------------
 
 /// `osbx policy ls`.
-pub fn policy_ls() -> io::Result<()> {
-    let p = StoredPolicy::load()?;
+pub fn policy_ls(engine: &EngineClient) -> io::Result<()> {
+    let p = engine.policy_get()?;
     println!("preset: {}", p.preset);
     for r in &p.rules {
         println!(
@@ -966,99 +342,58 @@ pub fn policy_ls() -> io::Result<()> {
 }
 
 /// `osbx policy init PRESET`.
-pub fn policy_init(preset: &str) -> io::Result<()> {
-    preset
-        .parse::<osbx_policy::Preset>()
-        .map_err(io::Error::other)?;
-    let mut p = StoredPolicy::load()?;
-    p.preset = preset.to_owned();
-    p.save()?;
-    reload_all();
-    Ok(())
+pub fn policy_init(engine: &EngineClient, preset: &str) -> io::Result<()> {
+    engine.policy_init(preset)
 }
 
 /// `osbx policy allow|deny DEST...`.
-pub fn policy_add(action: &str, dests: &[String], sandbox: Option<String>) -> io::Result<()> {
-    let mut p = StoredPolicy::load()?;
-    for d in dests
-        .iter()
-        .flat_map(|d| d.split(','))
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-    {
-        d.parse::<osbx_policy::Destination>()
-            .map_err(|e| io::Error::other(format!("{d}: {e}")))?;
-        let rule = StoredRule {
-            action: action.to_owned(),
-            dest: d.to_owned(),
-            sandbox: sandbox.clone(),
-        };
-        if !p.rules.contains(&rule) {
-            p.rules.push(rule);
-        }
-    }
-    p.save()?;
-    reload_all();
-    Ok(())
+pub fn policy_add(
+    engine: &EngineClient,
+    action: &str,
+    dests: &[String],
+    sandbox: Option<String>,
+) -> io::Result<()> {
+    engine.policy_add(action, dests, sandbox)
 }
 
-/// `osbx policy pending NAME`: destinations refused for want of approval.
-pub fn policy_pending(name: &str) -> io::Result<()> {
-    let v = supervisor::request(name, json!({"op": "pending"}))?;
-    let list = v["pending"].as_array().cloned().unwrap_or_default();
+/// `osbx policy pending NAME`.
+pub fn policy_pending(engine: &EngineClient, name: &str) -> io::Result<()> {
+    let list = engine.policy_pending(name)?;
     if list.is_empty() {
         println!("no pending destinations");
     }
     for p in list {
-        println!(
-            "{:<40} {} attempt(s)",
-            p["dest"].as_str().unwrap_or("?"),
-            p["attempts"]
-        );
+        println!("{:<40} {} attempt(s)", p.dest, p.attempts);
     }
     Ok(())
 }
 
-/// `osbx policy approve NAME DEST...`: allow for this sandbox (or all sandboxes).
-pub fn policy_approve(name: &str, dests: &[String], all_sandboxes: bool) -> io::Result<()> {
-    Record::load(name)?;
-    // "host:443" from the pending list means the web default; store it as the bare host
-    let dests: Vec<String> = dests
-        .iter()
-        .map(|d| d.strip_suffix(":443").unwrap_or(d).to_owned())
-        .collect();
-    policy_add("allow", &dests, (!all_sandboxes).then(|| name.to_owned()))
+/// `osbx policy approve NAME DEST...`.
+pub fn policy_approve(
+    engine: &EngineClient,
+    name: &str,
+    dests: &[String],
+    all_sandboxes: bool,
+) -> io::Result<()> {
+    engine.policy_approve(name, dests, all_sandboxes)
 }
 
 /// `osbx policy rm DEST`.
-pub fn policy_rm(dest: &str, sandbox: Option<String>) -> io::Result<()> {
-    let mut p = StoredPolicy::load()?;
-    let before = p.rules.len();
-    p.rules
-        .retain(|r| !(r.dest == dest && r.sandbox == sandbox));
-    if p.rules.len() == before {
-        return Err(io::Error::other(format!("no rule for {dest}")));
-    }
-    p.save()?;
-    reload_all();
-    Ok(())
+pub fn policy_rm(engine: &EngineClient, dest: &str, sandbox: Option<String>) -> io::Result<()> {
+    engine.policy_rm(dest, sandbox)
 }
 
-// ---- secrets -----------------------------------------------------------------------------
-
-fn store() -> io::Result<osbx_secrets::FileStore> {
-    osbx_secrets::FileStore::open(home().join("secrets"))
-        .map_err(|e| io::Error::other(e.to_string()))
-}
+// ---- Secrets (`osbx-secretsd`) ---------------------------------------------------------
 
 /// `osbx secret set`.
 pub fn secret_set(
+    secrets: &SecretsClient,
     service: &str,
     sandbox: Option<String>,
     command: Option<String>,
     reference: Option<String>,
 ) -> io::Result<()> {
-    use osbx_secrets::{Refresh, Scope, SecretStore, Source, Stored};
+    use osbx_secrets::{Refresh, Scope, Source, Stored};
     let base_service = service.split_once(':').map_or(service, |(s, _)| s);
     if osbx_secrets::find_service(base_service).is_none() {
         eprintln!(
@@ -1076,140 +411,183 @@ pub fn secret_set(
             io::stdin().read_to_string(&mut v)?;
             let v = v.trim_end_matches(['\r', '\n']).to_owned();
             if v.is_empty() {
-                return Err(io::Error::other("empty secret"));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty secret"));
             }
             Source::Value(v)
         }
-        _ => return Err(io::Error::other("use only one of --command and --ref")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use only one of --command and --ref",
+            ));
+        }
     };
     let scope = sandbox.map_or(Scope::Global, Scope::Sandbox);
-    store()?
-        .set(
-            &scope,
-            service,
-            Stored {
-                source,
-                refresh: Refresh::Default,
-            },
-        )
-        .map_err(|e| io::Error::other(e.to_string()))
+    secrets.set(
+        scope,
+        service,
+        Stored {
+            source,
+            refresh: Refresh::Default,
+        },
+    )
 }
 
 /// `osbx secret ls`.
-pub fn secret_ls() -> io::Result<()> {
-    use osbx_secrets::{Scope, SecretStore};
-    for (scope, svc) in store()?
-        .list()
-        .map_err(|e| io::Error::other(e.to_string()))?
-    {
-        match scope {
-            Scope::Global => println!("{svc}  (global)"),
-            Scope::Sandbox(s) => println!("{svc}  (sandbox {s})"),
+pub fn secret_ls(secrets: &SecretsClient) -> io::Result<()> {
+    for item in secrets.list()? {
+        match item.scope {
+            SecretScopeDto::Global => println!("{}  (global)", item.service),
+            SecretScopeDto::Sandbox(s) => println!("{}  (sandbox {s})", item.service),
         }
     }
     Ok(())
 }
 
 /// `osbx secret rm`.
-pub fn secret_rm(service: &str, sandbox: Option<String>) -> io::Result<()> {
-    use osbx_secrets::{Scope, SecretStore};
-    let scope = sandbox.map_or(Scope::Global, Scope::Sandbox);
-    if !store()?
-        .remove(&scope, service)
-        .map_err(|e| io::Error::other(e.to_string()))?
-    {
-        return Err(io::Error::other(format!(
-            "no secret {service:?} in that scope"
-        )));
+pub fn secret_rm(
+    secrets: &SecretsClient,
+    service: &str,
+    sandbox: Option<String>,
+) -> io::Result<()> {
+    let scope = sandbox.map_or(osbx_secrets::Scope::Global, osbx_secrets::Scope::Sandbox);
+    if !secrets.remove(scope, service)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no secret {service:?} in that scope"),
+        ));
     }
     Ok(())
 }
 
-fn parse_mechanism(s: &str) -> io::Result<osbx_secrets::Mechanism> {
-    match s {
-        "api-key" | "apiKey" => Ok(osbx_secrets::Mechanism::ApiKey),
-        "oauth" => Ok(osbx_secrets::Mechanism::Oauth),
-        other => Err(io::Error::other(format!(
-            "unknown mechanism {other:?} (api-key | oauth)"
-        ))),
-    }
+/// `osbx secret bind`.
+pub fn secret_bind(
+    secrets: &SecretsClient,
+    service: &str,
+    mechanism: &str,
+    domains: &[String],
+) -> io::Result<()> {
+    secrets.bind(service, mechanism, domains)
 }
 
-/// `osbx secret bind SERVICE [--mechanism api-key|oauth] [--domain D]...`.
-pub fn secret_bind(service: &str, mechanism: &str, domains: &[String]) -> io::Result<()> {
-    let mech = parse_mechanism(mechanism)?;
-    let doms: Vec<String> = if domains.is_empty() && mech == osbx_secrets::Mechanism::ApiKey {
-        match osbx_secrets::find_service(service) {
-            Some(svc) => svc.inject_rules().into_iter().map(|r| r.domain).collect(),
-            None => {
-                return Err(io::Error::other(format!(
-                    "service {service:?} is not built-in: pass at least one --domain"
-                )));
-            }
-        }
-    } else if domains.is_empty() {
-        return Err(io::Error::other("pass at least one --domain"));
-    } else {
-        domains.to_vec()
-    };
-    for d in &doms {
-        d.parse::<osbx_policy::Destination>()
-            .map_err(|e| io::Error::other(format!("domain {d:?}: {e}")))?;
-    }
-    let mut b = crate::state::load_bindings()?.unwrap_or_default();
-    let refs: Vec<&str> = doms.iter().map(String::as_str).collect();
-    b.approve(service, mech, &refs);
-    let path = crate::state::bindings_path();
-    if let Some(parent) = path.parent() {
-        crate::sys::create_private_dir(parent)?;
-    }
-    crate::sys::write_private(&path, b.to_yaml().as_bytes())?;
-    Ok(())
+/// `osbx secret unbind`.
+pub fn secret_unbind(
+    secrets: &SecretsClient,
+    service: &str,
+    mechanism: Option<&str>,
+) -> io::Result<()> {
+    secrets.unbind(service, mechanism)
 }
 
-/// `osbx secret unbind SERVICE [--mechanism api-key|oauth]`.
-pub fn secret_unbind(service: &str, mechanism: Option<&str>) -> io::Result<()> {
-    let mech = mechanism.map(parse_mechanism).transpose()?;
-    let mut b = crate::state::load_bindings()?.unwrap_or_default();
-    if !b.revoke(service, mech) {
-        return Err(io::Error::other(format!(
-            "no binding for service {service:?}"
-        )));
-    }
-    let path = crate::state::bindings_path();
-    if let Some(parent) = path.parent() {
-        crate::sys::create_private_dir(parent)?;
-    }
-    crate::sys::write_private(&path, b.to_yaml().as_bytes())?;
-    Ok(())
-}
-
-/// `osbx secret bindings`: list approved credential bindings.
-pub fn secret_bindings() -> io::Result<()> {
-    match crate::state::load_bindings()? {
-        None => println!(
+/// `osbx secret bindings`.
+pub fn secret_bindings(secrets: &SecretsClient) -> io::Result<()> {
+    let b = secrets.get_bindings()?;
+    if !b.active {
+        println!(
             "no credentials.yaml (all stored secrets allowed; run `osbx secret bind` to enforce bindings)"
-        ),
-        Some(b) => {
-            let entries = b.entries();
-            if entries.is_empty() {
-                println!(
-                    "no approved bindings (credentials.yaml is active: all injections withheld)"
-                );
-            }
-            for (svc, mech, doms) in entries {
-                let m = match mech {
-                    osbx_secrets::Mechanism::ApiKey => "api-key",
-                    osbx_secrets::Mechanism::Oauth => "oauth",
-                };
-                println!("{svc:<16} {m:<8} {}", doms.join(", "));
-            }
-        }
+        );
+        return Ok(());
+    }
+    if b.entries.is_empty() {
+        println!("no approved bindings (credentials.yaml is active: all injections withheld)");
+    }
+    for e in b.entries {
+        println!(
+            "{:<16} {:<8} {}",
+            e.service,
+            e.mechanism,
+            e.domains.join(", ")
+        );
     }
     Ok(())
 }
 
-// ---- compiled spec runner (shared by `osbx env` and `osbx compose`) ----------------------
+// ---- VMM Probe & Windows Tools ---------------------------------------------------------
+
+/// `osbx vmm probe`.
+pub fn vmm_probe(engine: &EngineClient, run_guest: bool, require_nested: bool) -> io::Result<bool> {
+    let resp = engine.vmm_probe(run_guest, require_nested)?;
+    print!("{}", resp.report);
+    Ok(resp.ok)
+}
+
+/// `osbx windows sources`.
+pub fn windows_sources(engine: &EngineClient) -> io::Result<()> {
+    for s in engine.windows_sources()? {
+        println!("{:<18} {}", s.id, s.title);
+    }
+    Ok(())
+}
+
+fn confirm_windows_eula(
+    engine: &EngineClient,
+    source_id: &str,
+    accept_eula: bool,
+) -> io::Result<bool> {
+    if accept_eula {
+        return Ok(true);
+    }
+    let sources = engine.windows_sources()?;
+    let Some(src) = sources.into_iter().find(|s| s.id == source_id) else {
+        return Ok(false);
+    };
+    let Some(terms) = src.terms else {
+        return Ok(true);
+    };
+    if !client::is_tty(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is subject to Microsoft's license terms ({terms}); re-run with --accept-eula",
+                src.id
+            ),
+        ));
+    }
+    eprintln!("{} — {}", src.id, src.title);
+    eprintln!("License terms: {terms}");
+    eprint!("Accept license terms and download? [y/N]: ");
+    let _ = io::stderr().flush();
+    let mut ans = String::new();
+    io::stdin().read_line(&mut ans)?;
+    let t = ans.trim();
+    if t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes") {
+        Ok(true)
+    } else {
+        Err(io::Error::other("aborted: license terms were not accepted"))
+    }
+}
+
+/// `osbx windows fetch`.
+pub fn windows_fetch(engine: &EngineClient, source: &str, accept_eula: bool) -> io::Result<()> {
+    let accepted = confirm_windows_eula(engine, source, accept_eula)?;
+    let path = engine.windows_fetch(source, accepted, |l| eprintln!("{l}"))?;
+    println!("{path}");
+    Ok(())
+}
+
+/// `osbx windows build-base`.
+pub fn windows_build_base(engine: &EngineClient, mut req: WindowsBuildBaseReq) -> io::Result<()> {
+    if let WindowsInstallerDto::Source {
+        ref id,
+        ref mut accept_eula,
+    } = req.installer
+    {
+        *accept_eula = confirm_windows_eula(engine, id, *accept_eula)?;
+    }
+    engine.windows_build_base(&req, |l| eprintln!("{l}"))
+}
+
+/// `osbx windows import`.
+pub fn windows_import(engine: &EngineClient, req: &WindowsImportReq) -> io::Result<()> {
+    engine.windows_import(req, |l| eprintln!("{l}"))
+}
+
+/// `osbx windows build`.
+pub fn windows_build(engine: &EngineClient, req: &WindowsBuildReq) -> io::Result<()> {
+    engine.windows_build(req, |l| eprintln!("{l}"))
+}
+
+// ---- Compiled spec runner (shared by `osbx env` and `osbx compose`) --------------------
 
 fn resolve_host_path(base_dir: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
@@ -1249,14 +627,18 @@ fn run_host_hooks(hooks: &[osbx_spec::HostCommandSpec], default_dir: &Path) -> i
     Ok(())
 }
 
-/// Convert a compiled [`osbx_spec::SandboxSpec`] into [`CreateOpts`] + resolved runtime name.
 fn spec_to_create_opts(
     project: &osbx_spec::ProjectSpec,
     key: &str,
     spec: &osbx_spec::SandboxSpec,
     base_dir: &Path,
     explicit_runtime_name: Option<String>,
+    is_remote: bool,
 ) -> io::Result<(String, CreateOpts)> {
+    if is_remote {
+        crate::compose::validate_remote_spec(key, spec)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     let kit_sources: Vec<String> = spec
         .kits
         .iter()
@@ -1295,28 +677,38 @@ fn spec_to_create_opts(
 
     let mut mounts = BTreeMap::new();
     let mut extra_shares = Vec::new();
+    let mut named_volumes = Vec::new();
     let project_prefix = project.name.as_deref().unwrap_or("default");
 
-    // Kit-scoped `mounts:` entries
     for k in &spec.kits {
         for (guest, host) in &k.mounts {
-            mounts.insert(guest.clone(), resolve_host_path(base_dir, host));
+            mounts.insert(
+                guest.clone(),
+                resolve_host_path(base_dir, host)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
 
     for m in &spec.mounts {
         match m.kind {
             osbx_spec::MountKind::KitMount => {
-                mounts.insert(m.target.clone(), resolve_host_path(base_dir, &m.source));
+                mounts.insert(
+                    m.target.clone(),
+                    resolve_host_path(base_dir, &m.source)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             osbx_spec::MountKind::Bind => {
-                let host_dir = resolve_host_path(base_dir, &m.source);
-                // Also register under `mounts` so if a kit declares `host-mount@1` at `m.target`,
-                // it uses this host directory instead of an app-data default.
+                let host_dir = resolve_host_path(base_dir, &m.source)
+                    .to_string_lossy()
+                    .into_owned();
                 mounts
                     .entry(m.target.clone())
                     .or_insert_with(|| host_dir.clone());
-                extra_shares.push(StoredShare {
+                extra_shares.push(ShareDto {
                     host_dir,
                     guest_path: m.target.clone(),
                     read_only: m.read_only,
@@ -1324,20 +716,35 @@ fn spec_to_create_opts(
                 });
             }
             osbx_spec::MountKind::Volume => {
-                let host_dir = match project.volumes.get(&m.source).map(|v| &v.driver) {
+                match project.volumes.get(&m.source).map(|v| &v.driver) {
                     Some(osbx_spec::VolumeDriver::Host { path }) => {
-                        resolve_host_path(base_dir, path)
+                        if is_remote {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "sandbox {key:?}: host-path volume {:?} is not supported on remote engines",
+                                    m.source
+                                ),
+                            ));
+                        }
+                        extra_shares.push(ShareDto {
+                            host_dir: resolve_host_path(base_dir, path)
+                                .to_string_lossy()
+                                .into_owned(),
+                            guest_path: m.target.clone(),
+                            read_only: m.read_only,
+                            backend: m.backend,
+                        });
                     }
-                    _ => home()
-                        .join("volumes")
-                        .join(format!("{project_prefix}_{}", m.source)),
-                };
-                extra_shares.push(StoredShare {
-                    host_dir,
-                    guest_path: m.target.clone(),
-                    read_only: m.read_only,
-                    backend: m.backend,
-                });
+                    _ => {
+                        named_volumes.push(NamedVolumeMountDto {
+                            volume_key: format!("{project_prefix}_{}", m.source),
+                            guest_path: m.target.clone(),
+                            read_only: m.read_only,
+                            backend: m.backend,
+                        });
+                    }
+                }
             }
             osbx_spec::MountKind::Clone => {
                 let host_dir = resolve_host_path(base_dir, &m.source);
@@ -1372,7 +779,7 @@ fn spec_to_create_opts(
     let opts = CreateOpts {
         agent: spec.agent.clone(),
         image: spec.image.clone(),
-        name: explicit_runtime_name.clone().or_else(|| spec.name.clone()),
+        name: explicit_runtime_name.or_else(|| spec.name.clone()),
         no_workspace: ws.is_none(),
         workspace: ws,
         clone,
@@ -1389,11 +796,13 @@ fn spec_to_create_opts(
         mounts,
         workdir: spec.workdir.clone(),
         extra_shares,
+        named_volumes,
         firewall,
         vtpm: false,
         share_backend: ws_backend,
         allowed_secrets: (!spec.secrets.is_empty()).then(|| spec.secrets.keys().cloned().collect()),
         spec_hash: Some(crate::compose::spec_hash(spec)),
+        pull_policy: spec.pull_policy,
     };
 
     let name = opts
@@ -1403,9 +812,8 @@ fn spec_to_create_opts(
     Ok((name, opts))
 }
 
-/// Ensure a sandbox from [`osbx_spec::SandboxSpec`] exists, apply resource/firewall updates,
-/// start it, and publish declared ports. Returns the runtime sandbox name.
 fn ensure_started_spec(
+    engine: &EngineClient,
     project: &osbx_spec::ProjectSpec,
     key: &str,
     spec: &osbx_spec::SandboxSpec,
@@ -1413,72 +821,49 @@ fn ensure_started_spec(
     explicit_runtime_name: Option<String>,
 ) -> io::Result<String> {
     run_host_hooks(&spec.hooks.initialize, base_dir)?;
-    let (name, opts) = spec_to_create_opts(project, key, spec, base_dir, explicit_runtime_name)?;
-    let existed = sandbox_dir(&name).join("sandbox.json").exists();
-    if !existed {
-        apply_pull_policy(spec)?;
-        create(&CreateOpts {
-            name: Some(name.clone()),
-            ..opts
-        })?;
+    let (name, opts) = spec_to_create_opts(
+        project,
+        key,
+        spec,
+        base_dir,
+        explicit_runtime_name,
+        engine.is_remote(),
+    )?;
+    let existing = engine.get_sandbox(&name)?;
+    if existing.is_none() {
+        create(
+            engine,
+            &CreateOpts {
+                name: Some(name.clone()),
+                ..opts
+            },
+        )?;
         run_host_hooks(&spec.hooks.post_create, base_dir)?;
     } else {
-        // resource, firewall, credential allowlist, and spec_hash changes apply to the existing sandbox
-        let mut rec = Record::load(&name)?;
-        let before = (
-            rec.mem_mib,
-            rec.cpus,
-            rec.root_size_mib,
-            rec.firewall.clone(),
-            rec.allowed_secrets.clone(),
-        );
-        let hash_changed = rec.spec_hash != opts.spec_hash;
-        if spec.resources.memory_mib.is_some() {
-            rec.mem_mib = opts.mem_mib;
-        }
-        if spec.resources.cpus.is_some() {
-            rec.cpus = opts.cpus;
-        }
-        if opts.root_size_mib.is_some() {
-            rec.root_size_mib = opts.root_size_mib;
-        }
-        if opts.firewall.is_some() {
-            rec.firewall = opts.firewall.clone();
-        }
-        rec.allowed_secrets = opts.allowed_secrets.clone();
-        rec.spec_hash = opts.spec_hash.clone();
-        let runtime_changed = (
-            rec.mem_mib,
-            rec.cpus,
-            rec.root_size_mib,
-            rec.firewall.clone(),
-            rec.allowed_secrets.clone(),
-        ) != before;
-        if runtime_changed || hash_changed {
-            rec.save()?;
-            if runtime_changed && supervisor::is_running(&name) {
-                eprintln!(
-                    "note: resources/firewall/credentials changed (memory {} MiB, {} vCPUs, disk {}); they apply after `osbx stop {name}`",
-                    rec.mem_mib,
-                    rec.cpus,
-                    rec.root_size_mib
-                        .map_or("unchanged".into(), |m| format!("{m} MiB"))
-                );
-            }
+        let upd = UpdateSandboxReq {
+            mem_mib: spec.resources.memory_mib.map(|_| opts.mem_mib),
+            cpus: spec.resources.cpus.map(|_| opts.cpus),
+            root_size_mib: opts.root_size_mib,
+            firewall: opts.firewall.clone(),
+            allowed_secrets: Some(opts.allowed_secrets.clone()),
+            spec_hash: opts.spec_hash.clone(),
+        };
+        let resp = engine.update_sandbox(&name, &upd)?;
+        if resp.runtime_changed && resp.running {
+            eprintln!(
+                "note: resources/firewall/credentials changed (memory {} MiB, {} vCPUs, disk {}); they apply after `osbx stop {name}`",
+                resp.mem_mib,
+                resp.cpus,
+                resp.root_size_mib
+                    .map_or("unchanged".into(), |m| format!("{m} MiB"))
+            );
         }
     }
-    start(&name)?;
+    start(engine, &name)?;
     for p in &spec.ports {
         let host = format!("{}:{}", p.host_ip, p.host);
-        match supervisor::request(
-            &name,
-            json!({"op": "publish", "host": host, "guest": p.target}),
-        ) {
-            Ok(v) => eprintln!(
-                "published {} -> sandbox port {}",
-                v["host"].as_str().unwrap_or("?"),
-                p.target
-            ),
+        match engine.publish_port(&name, &host, p.target) {
+            Ok(pubp) => eprintln!("published {} -> sandbox port {}", pubp.host, pubp.guest),
             Err(err) => eprintln!("warning: port {}: {err}", p.target),
         }
     }
@@ -1486,33 +871,39 @@ fn ensure_started_spec(
 }
 
 fn attach_spec(
+    engine: &EngineClient,
     name: &str,
     spec: &osbx_spec::SandboxSpec,
     override_cmd: &[String],
 ) -> io::Result<i32> {
-    let rec = Record::load(name)?;
+    let detail = engine.get_sandbox(name)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no sandbox named {name:?}"),
+        )
+    })?;
     let tty = client::is_tty(0) && client::is_tty(1);
     let cmd = if !override_cmd.is_empty() {
         override_cmd.to_vec()
     } else {
         spec.command.clone().unwrap_or_default()
     };
-    let mut req = agent_request(&rec, &cmd);
+    let mut req = agent_request(&detail, &cmd, client::is_tty(0));
     if override_cmd.is_empty()
         && let Some(ep) = &spec.entrypoint
     {
         req.argv = ep
             .iter()
             .cloned()
-            .chain(req.argv.into_iter().skip(rec.launch.argv.len().min(1)))
+            .chain(req.argv.into_iter().skip(detail.launch.argv.len().min(1)))
             .collect();
     }
-    client::exec(name, req, Attach { stdin: true, tty })
+    client::exec(engine, name, req, Attach { stdin: true, tty })
 }
 
-/// Determine whether each selected sandbox is new, changed, or unchanged compared to its
-/// stored `sandbox.json`, and require plan approval whenever any sandbox is new or changed.
 fn approve_plan_if_needed(
+    engine: &EngineClient,
+    secrets: Option<&[SecretMeta]>,
     project: &osbx_spec::ProjectSpec,
     profiles: &[String],
     selected: &[(&str, &osbx_spec::SandboxSpec)],
@@ -1520,7 +911,6 @@ fn approve_plan_if_needed(
     auto_approve: bool,
 ) -> io::Result<()> {
     use crate::compose::PlanChange;
-    use std::io::Write;
 
     let mut changes = BTreeMap::new();
     let mut needs_approval = false;
@@ -1531,18 +921,17 @@ fn approve_plan_if_needed(
             spec.name.clone().unwrap_or_else(|| (*key).to_owned())
         };
         let new_hash = crate::compose::spec_hash(spec);
-        let state = if !sandbox_dir(&rname).join("sandbox.json").exists() {
-            needs_approval = true;
-            PlanChange::New
-        } else {
-            match Record::load(&rname) {
-                Ok(rec) if rec.spec_hash.as_deref() == Some(new_hash.as_str()) => {
-                    PlanChange::Unchanged
-                }
-                _ => {
-                    needs_approval = true;
-                    PlanChange::Changed
-                }
+        let state = match engine.get_sandbox(&rname)? {
+            None => {
+                needs_approval = true;
+                PlanChange::New
+            }
+            Some(rec) if rec.spec_hash.as_deref() == Some(new_hash.as_str()) => {
+                PlanChange::Unchanged
+            }
+            Some(_) => {
+                needs_approval = true;
+                PlanChange::Changed
             }
         };
         changes.insert((*key).to_owned(), state);
@@ -1552,7 +941,7 @@ fn approve_plan_if_needed(
         return Ok(());
     }
 
-    let plan = crate::compose::format_plan_with_changes(project, profiles, &changes);
+    let plan = crate::compose::format_plan_with_changes(project, profiles, &changes, secrets);
     eprintln!("{plan}");
     if auto_approve {
         eprintln!("plan approved (--yes)");
@@ -1583,16 +972,17 @@ fn approve_plan_if_needed(
     }
 }
 
-/// `osbx env run [FILE]`: compile `sbxenv.yaml` into [`osbx_spec::ProjectSpec`], require plan
-/// approval if the sandbox is new or changed, create/start its sandbox, and attach unless `detach`.
+/// `osbx env run [FILE]`.
 pub fn env_run(
+    engine: &EngineClient,
+    secrets: &SecretsClient,
     file: &Path,
     env_args: &[String],
     detach: bool,
     auto_approve: bool,
 ) -> io::Result<i32> {
     let text = std::fs::read_to_string(file)?;
-    let dir = crate::state::plain_path(&std::fs::canonicalize(
+    let dir = crate::sys::plain_path(&std::fs::canonicalize(
         file.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
@@ -1609,19 +999,28 @@ pub fn env_run(
         .iter()
         .next()
         .ok_or_else(|| io::Error::other("sbxenv.yaml produced no sandbox"))?;
-    approve_plan_if_needed(&project, &[], &[(key.as_str(), spec)], false, auto_approve)?;
-    let name = ensure_started_spec(&project, key, spec, &dir, spec.name.clone())?;
+    let stored = secrets.list().ok();
+    approve_plan_if_needed(
+        engine,
+        stored.as_deref(),
+        &project,
+        &[],
+        &[(key.as_str(), spec)],
+        false,
+        auto_approve,
+    )?;
+    let name = ensure_started_spec(engine, &project, key, spec, &dir, spec.name.clone())?;
     if detach {
         return Ok(0);
     }
-    attach_spec(&name, spec, &[])
+    attach_spec(engine, &name, spec, &[])
 }
 
-/// `osbx compose up`: create & start selected sandboxes from `osbx-compose.yml`.
-/// Requires plan approval when any selected sandbox is new or changed unless `auto_approve` (`-y`).
-/// Attaches automatically if a single sandbox is selected and `detach` is `false`.
+/// `osbx compose up`.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_up(
+    engine: &EngineClient,
+    secrets: &SecretsClient,
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
@@ -1633,11 +1032,27 @@ pub fn compose_up(
     let loaded = crate::compose::load(files, cli_args, no_user_base).map_err(io::Error::other)?;
     let selected = crate::compose::select_sandboxes(&loaded.project, profiles, requested)
         .map_err(io::Error::other)?;
-    approve_plan_if_needed(&loaded.project, profiles, &selected, true, auto_approve)?;
+    if engine.is_remote() {
+        for (key, spec) in &selected {
+            crate::compose::validate_remote_spec(key, spec)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+    }
+    let stored = secrets.list().ok();
+    approve_plan_if_needed(
+        engine,
+        stored.as_deref(),
+        &loaded.project,
+        profiles,
+        &selected,
+        true,
+        auto_approve,
+    )?;
     let mut started = Vec::with_capacity(selected.len());
     for (key, spec) in &selected {
         let rname = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
-        let name = ensure_started_spec(&loaded.project, key, spec, &loaded.dir, Some(rname))?;
+        let name =
+            ensure_started_spec(engine, &loaded.project, key, spec, &loaded.dir, Some(rname))?;
         started.push((name, *spec));
     }
     if detach || started.len() != 1 {
@@ -1647,13 +1062,14 @@ pub fn compose_up(
         return Ok(0);
     }
     let (name, spec) = &started[0];
-    attach_spec(name, spec, &[])
+    attach_spec(engine, name, spec, &[])
 }
 
-/// `osbx compose run [SANDBOX] [-- CMD...]`: create/start one sandbox and attach (or run `CMD`).
-/// Requires plan approval when the sandbox is new or changed unless `auto_approve` (`-y`).
+/// `osbx compose run`.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_run(
+    engine: &EngineClient,
+    secrets: &SecretsClient,
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
@@ -1673,94 +1089,74 @@ pub fn compose_run(
             keys.join(", ")
         )));
     }
-    approve_plan_if_needed(&loaded.project, profiles, &selected, true, auto_approve)?;
+    if engine.is_remote() {
+        let (key, spec) = selected[0];
+        crate::compose::validate_remote_spec(key, spec)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+    let stored = secrets.list().ok();
+    approve_plan_if_needed(
+        engine,
+        stored.as_deref(),
+        &loaded.project,
+        profiles,
+        &selected,
+        true,
+        auto_approve,
+    )?;
     let (key, spec) = selected[0];
     let rname = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
-    let name = ensure_started_spec(&loaded.project, key, spec, &loaded.dir, Some(rname))?;
-    attach_spec(&name, spec, command)
+    let name = ensure_started_spec(engine, &loaded.project, key, spec, &loaded.dir, Some(rname))?;
+    attach_spec(engine, &name, spec, command)
 }
 
-/// Collect unique OCI image and kit references declared by `selected` sandboxes in order.
-fn collect_compose_images(selected: &[(&str, &osbx_spec::SandboxSpec)]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push_unique = |img: String| {
-        if !out.contains(&img) {
-            out.push(img);
+fn collect_compose_images(
+    engine: &EngineClient,
+    selected: &[(&str, &osbx_spec::SandboxSpec)],
+) -> Vec<PullImageItem> {
+    let templates = engine.list_templates().unwrap_or_default();
+    let is_win_tpl = |name: &str| {
+        templates
+            .iter()
+            .any(|t| t.name == name && t.guest_os == GuestOsDto::Windows)
+    };
+    let mut out: Vec<PullImageItem> = Vec::new();
+    let mut push_unique = |image: String, windows: bool| {
+        if !out.iter().any(|i| i.image == image && i.windows == windows) {
+            out.push(PullImageItem { image, windows });
         }
     };
     for (_, spec) in selected {
         if let Some(t) = &spec.template {
-            // kits of Windows-template sandboxes are windows/amd64 images
-            if crate::wintpl::Template::load(t).is_ok_and(|t| t.is_windows()) {
+            if is_win_tpl(t) {
                 for k in &spec.kits {
                     if k.kind == osbx_spec::KitSourceKind::Oci {
-                        push_unique(format!("{WINDOWS_IMAGE_PREFIX}{}", k.source));
+                        push_unique(k.source.clone(), true);
                     }
                 }
             }
             continue;
         }
         if let Some(img) = &spec.image {
-            push_unique(img.clone());
+            push_unique(img.clone(), false);
         }
         let mut has_oci_kit = false;
         for k in &spec.kits {
             if k.kind == osbx_spec::KitSourceKind::Oci {
                 has_oci_kit = true;
-                push_unique(k.source.clone());
+                push_unique(k.source.clone(), false);
             }
         }
         if spec.image.is_none() && !has_oci_kit {
-            push_unique(image_for(&spec.agent));
+            push_unique(image_for(&spec.agent), false);
         }
     }
     out
 }
 
-/// Marks a collected image as the windows/amd64 variant.
-const WINDOWS_IMAGE_PREFIX: &str = "windows:";
-
-fn pull_collected(img: &str) -> io::Result<crate::images::PullOutcome> {
-    match img.strip_prefix(WINDOWS_IMAGE_PREFIX) {
-        Some(i) => crate::images::pull_windows(i),
-        None => crate::images::pull(img),
-    }
-}
-
-/// Apply `spec.pull_policy` (`always`, `never`, or default `missing`) before creating a sandbox.
-fn apply_pull_policy(spec: &osbx_spec::SandboxSpec) -> io::Result<()> {
-    match spec.pull_policy.unwrap_or(osbx_spec::PullPolicy::Missing) {
-        osbx_spec::PullPolicy::Missing => Ok(()),
-        osbx_spec::PullPolicy::Always => {
-            for img in collect_compose_images(&[("", spec)]) {
-                eprintln!("pulling {img} ...");
-                let out = pull_collected(&img)?;
-                if out.updated() {
-                    eprintln!(
-                        "  updated {img} ({} -> {})",
-                        out.old_id.as_deref().unwrap_or("?"),
-                        out.new_id
-                    );
-                }
-            }
-            Ok(())
-        }
-        osbx_spec::PullPolicy::Never => {
-            for img in collect_compose_images(&[("", spec)]) {
-                if !img.starts_with(WINDOWS_IMAGE_PREFIX) && !crate::images::is_cached(&img) {
-                    return Err(io::Error::other(format!(
-                        "image {img:?} is not cached locally and pull_policy is \"never\"; run `osbx compose pull` first"
-                    )));
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-/// `osbx compose pull [--ignore-pull-failures] [SANDBOX...]`: refresh OCI base images and
-/// OCI kits declared in `osbx-compose.yml` from their registries.
+/// `osbx compose pull`.
 pub fn compose_pull(
+    engine: &EngineClient,
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
@@ -1771,33 +1167,32 @@ pub fn compose_pull(
     let loaded = crate::compose::load(files, cli_args, no_user_base).map_err(io::Error::other)?;
     let selected = crate::compose::select_sandboxes(&loaded.project, profiles, requested)
         .map_err(io::Error::other)?;
-    let images = collect_compose_images(&selected);
+    let images = collect_compose_images(engine, &selected);
     if images.is_empty() {
         println!("no OCI images or kits to pull");
         return Ok(());
     }
+    let resp = engine.pull_images(
+        &PullImagesReq {
+            images,
+            ignore_failures: ignore_pull_failures,
+        },
+        |line| eprintln!("{line}"),
+    )?;
     let mut any_updated = false;
-    for img in &images {
-        eprintln!("pulling {img} ...");
-        match pull_collected(img) {
-            Ok(out) => {
-                if out.old_id.is_none() {
-                    println!("pulled {img} ({})", out.new_id);
-                } else if out.updated() {
-                    any_updated = true;
-                    println!(
-                        "updated {img} ({} -> {})",
-                        out.old_id.as_deref().unwrap_or("?"),
-                        out.new_id
-                    );
-                } else {
-                    println!("up to date {img} ({})", out.new_id);
-                }
+    for r in resp.results {
+        if let Some(err) = r.error {
+            eprintln!("warning: failed to pull {}: {err}", r.image);
+            continue;
+        }
+        let new_id = r.new_id.as_deref().unwrap_or("?");
+        match r.old_id.as_deref() {
+            None => println!("pulled {} ({new_id})", r.image),
+            Some(old) if old != new_id => {
+                any_updated = true;
+                println!("updated {} ({old} -> {new_id})", r.image);
             }
-            Err(e) if ignore_pull_failures => {
-                eprintln!("warning: failed to pull {img}: {e}");
-            }
-            Err(e) => return Err(e),
+            Some(_) => println!("up to date {} ({new_id})", r.image),
         }
     }
     if any_updated {
@@ -1808,9 +1203,9 @@ pub fn compose_pull(
     Ok(())
 }
 
-/// `osbx compose down [--rm] [SANDBOX...]`: stop (and optionally remove) sandboxes from
-/// `osbx-compose.yml`.
+/// `osbx compose down`.
 pub fn compose_down(
+    engine: &EngineClient,
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
@@ -1823,23 +1218,24 @@ pub fn compose_down(
         .map_err(io::Error::other)?;
     for (key, spec) in selected {
         let name = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
-        if !sandbox_dir(&name).join("sandbox.json").exists() {
+        if engine.get_sandbox(&name)?.is_none() {
             continue;
         }
         if remove {
             run_host_hooks(&spec.hooks.pre_remove, &loaded.dir)?;
-            rm(&name, true)?;
+            rm(engine, &name, true)?;
             eprintln!("removed {name}");
         } else {
-            stop(&name)?;
+            stop(engine, &name)?;
             eprintln!("stopped {name}");
         }
     }
     Ok(())
 }
 
-/// `osbx compose ps`: show status of sandboxes defined in `osbx-compose.yml`.
+/// `osbx compose ps`.
 pub fn compose_ps(
+    engine: &EngineClient,
     files: &[PathBuf],
     profiles: &[String],
     cli_args: &[String],
@@ -1852,19 +1248,21 @@ pub fn compose_ps(
         .into_iter()
         .map(|(k, _)| k)
         .collect();
+    let existing: BTreeMap<String, String> = engine
+        .list_sandboxes()?
+        .into_iter()
+        .map(|s| (s.name, s.status))
+        .collect();
     println!(
         "{:<18} {:<24} {:<10} {:<10} PROFILE",
         "SANDBOX", "NAME", "AGENT", "STATUS"
     );
     for (key, spec) in &loaded.project.sandboxes {
         let name = crate::compose::runtime_name(loaded.project.name.as_deref(), key, spec);
-        let status = if !sandbox_dir(&name).join("sandbox.json").exists() {
-            "not created"
-        } else if supervisor::is_running(&name) {
-            "running"
-        } else {
-            "stopped"
-        };
+        let status = existing
+            .get(&name)
+            .map(String::as_str)
+            .unwrap_or("not created");
         let prof = if spec.profiles.is_empty() {
             "-".to_owned()
         } else if active.contains(key.as_str()) {
@@ -1883,6 +1281,7 @@ pub fn compose_ps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use osbx_api::types::LaunchDto;
 
     #[test]
     fn names_and_images() {
@@ -1897,53 +1296,42 @@ mod tests {
     }
 
     #[test]
-    fn agent_request_prefers_workspace_and_image_user() {
-        let rec = Record {
+    fn agent_request_prefers_default_cwd_and_image_user() {
+        let detail = SandboxDetail {
             name: "n".into(),
-            guest_os: GuestOs::Linux,
+            guest_os: GuestOsDto::Linux,
             agent: "shell".into(),
             image: "i".into(),
-            workspace: Some(Workspace {
-                host: "/w".into(),
-                mode: WorkspaceMode::Direct,
-                backend: osbx_spec::ShareBackend::Auto,
-            }),
-            env: BTreeMap::new(),
+            status: "running".into(),
+            workspace: None,
+            workdir: None,
+            default_cwd: Some("/w".into()),
             mem_mib: 512,
             cpus: 1,
             root_size_mib: None,
-            launch: Launch {
+            launch: LaunchDto {
                 argv: vec!["claude".into()],
                 env: vec![],
                 user: "agent".into(),
                 workdir: "/home/agent".into(),
             },
-            created: 0,
-            kits: vec![],
-            docker: false,
-            mounts: BTreeMap::new(),
-            workdir: None,
-            extra_shares: vec![],
-            firewall: None,
-            vtpm: false,
-            disk_bus: None,
-            allowed_secrets: None,
+            sbx_platform: false,
+            interactive_tail: None,
             spec_hash: None,
+            ports: vec![],
+            created: 0,
         };
-        let r = agent_request(&rec, &[]);
+        let r = agent_request(&detail, &[], false);
         assert_eq!(
             (r.argv, r.cwd.as_deref(), r.user.as_deref()),
             (vec!["claude".to_owned()], Some("/w"), Some("agent"))
         );
-        let r = agent_request(&rec, &["bash".into()]);
+        let r = agent_request(&detail, &["bash".into()], false);
         assert_eq!(r.argv, ["bash"]);
 
-        // Windows guests never receive the host workspace path as their working directory
-        // (it would fail with ERROR_DIRECTORY); an explicit workdir is still honoured.
-        let mut win = rec;
-        win.guest_os = GuestOs::Windows;
-        assert_eq!(agent_request(&win, &[]).cwd, None);
-        win.workdir = Some(r"C:\src".into());
-        assert_eq!(agent_request(&win, &[]).cwd.as_deref(), Some(r"C:\src"));
+        let mut win = detail;
+        win.guest_os = GuestOsDto::Windows;
+        win.default_cwd = None;
+        assert_eq!(agent_request(&win, &[], false).cwd, None);
     }
 }

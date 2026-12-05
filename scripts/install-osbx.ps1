@@ -33,35 +33,38 @@ $Bin = Join-Path $Prefix 'bin'
 $Guest = Join-Path $Prefix 'guest'
 
 if (-not $SkipBuild) {
-  Write-Host '==> building osbx (release)'
+  Write-Host '==> building osbx, osbxd, osbx-secretsd (release)'
   Push-Location $Repo
   try {
-    & cargo build --release -p osbx-cli
+    & cargo build --release -p osbx-cli -p osbx-engine -p osbx-secretsd
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     $meta = & cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
   } finally { Pop-Location }
-  $Built = Join-Path $meta.target_directory 'release\osbx.exe'
+  $ReleaseDir = Join-Path $meta.target_directory 'release'
 } else {
-  $Built = Join-Path $Bin 'osbx.exe'
+  $ReleaseDir = $Bin
 }
 
 $Installed = Join-Path $Bin 'osbx.exe'
-$running = Get-Process osbx -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Installed }
+$running = Get-Process osbx, osbxd, osbx-secretsd -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Bin\*" }
 if ($running) {
   if (-not $Force) {
-    throw "osbx.exe in $Bin is in use (running sandboxes). Stop them first (osbx ls; osbx stop NAME) or pass -Force."
+    throw "osbx binaries in $Bin are in use (running daemons or sandboxes). Stop them first (osbx ls; osbx stop NAME) or pass -Force."
   }
-  Write-Host '==> stopping running sandboxes'
+  Write-Host '==> stopping running sandboxes and daemons'
   & $Installed ls | Select-Object -Skip 1 | ForEach-Object {
     $f = ($_ -split '\s+')
     if ($f[2] -eq 'running') { & $Installed stop $f[0] }
   }
+  Get-Process osbxd, osbx-secretsd -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Bin\*" } | Stop-Process -Force
 }
 
 New-Item -ItemType Directory -Force $Bin, $Guest | Out-Null
 if (-not $SkipBuild) {
-  Copy-Item $Built $Installed -Force
-  Write-Host "installed $Installed"
+  foreach ($exe in 'osbx.exe', 'osbxd.exe', 'osbx-secretsd.exe') {
+    Copy-Item (Join-Path $ReleaseDir $exe) (Join-Path $Bin $exe) -Force
+    Write-Host "installed $(Join-Path $Bin $exe)"
+  }
 }
 
 $Assets = Join-Path $Repo 'guest\assets'

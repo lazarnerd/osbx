@@ -1,16 +1,16 @@
-//! Client side of the supervisor protocol: interactive exec and file copy.
+//! Client side of interactive `exec` and `cp`, layered over [`osbx_api::EngineClient`]'s
+//! `Upgrade: osbx-proto` streams (works identically over local IPC and remote HTTPS).
 
-use crate::state::{GuestOs, Record, control_socket};
 pub use crate::sys::is_tty;
-use crate::sys::{LocalStream as UnixStream, RawMode, term_size};
-use osbx_proto::{
-    CHUNK, CP_GET, CP_PUT, CpRequest, ERROR, EXEC, EXIT, ExecRequest, OK, RESIZE, STDERR, STDIN,
-    STDIN_EOF, STDOUT, read_frame, resize_payload, write_frame,
-};
+use crate::sys::{RawMode, term_size};
+use osbx_api::EngineClient;
+use osbx_api::types::GuestOsDto;
+use osbx_proto::{CHUNK, CpRequest, ExecRequest};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// How to attach to a command.
 #[derive(Debug, Clone, Copy)]
@@ -21,11 +21,13 @@ pub struct Attach {
     pub tty: bool,
 }
 
-/// Run `req` in sandbox `name`. Output goes to our stdout/stderr; returns the exit status.
-pub fn exec(name: &str, mut req: ExecRequest, attach: Attach) -> io::Result<i32> {
-    let mut s = UnixStream::connect(control_socket(name))
-        .map_err(|e| io::Error::new(e.kind(), format!("sandbox {name:?} is not running ({e})")))?;
-    writeln!(s, "{{\"op\":\"exec\"}}")?;
+/// Run `req` in sandbox `name` on `engine`. Output goes to stdout/stderr; returns exit status.
+pub fn exec(
+    engine: &EngineClient,
+    name: &str,
+    mut req: ExecRequest,
+    attach: Attach,
+) -> io::Result<i32> {
     if attach.tty {
         req.tty = true;
         if let Some((r, c)) = term_size() {
@@ -33,21 +35,15 @@ pub fn exec(name: &str, mut req: ExecRequest, attach: Attach) -> io::Result<i32>
             req.cols = c;
         }
     }
-    write_frame(
-        &mut s,
-        EXEC,
-        &serde_json::to_vec(&req).map_err(io::Error::other)?,
-    )?;
-    let writer = Arc::new(Mutex::new(s.try_clone()?));
-    let done = Arc::new(AtomicBool::new(false));
     let _raw = if attach.tty && is_tty(0) {
         RawMode::enter()
     } else {
         None
     };
 
-    if attach.stdin {
-        let w = writer.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let stdin_rx = if attach.stdin {
+        let (tx, rx) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; CHUNK];
             let mut stdin = io::stdin();
@@ -55,76 +51,59 @@ pub fn exec(name: &str, mut req: ExecRequest, attach: Attach) -> io::Result<i32>
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if write_frame(&mut *w.lock().unwrap(), STDIN, &buf[..n]).is_err() {
+                        if tx.send(buf[..n].to_vec()).is_err() {
                             return;
                         }
                     }
                 }
             }
-            let _ = write_frame(&mut *w.lock().unwrap(), STDIN_EOF, &[]);
         });
+        Some(rx)
     } else {
-        write_frame(&mut *writer.lock().unwrap(), STDIN_EOF, &[])?;
-    }
-    if attach.tty {
-        let (w, done) = (writer.clone(), done.clone());
+        None
+    };
+
+    let resize_rx = if attach.tty {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let done_bg = done.clone();
         std::thread::spawn(move || {
             let mut last = term_size();
-            while !done.load(Ordering::SeqCst) {
+            while !done_bg.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(250));
                 let now = term_size();
                 if now != last
-                    && let Some((r, c)) = now
+                    && let Some(sz) = now
+                    && tx.send(sz).is_err()
                 {
-                    let _ = write_frame(&mut *w.lock().unwrap(), RESIZE, &resize_payload(r, c));
+                    break;
                 }
                 last = now;
             }
         });
-    }
+        Some(rx)
+    } else {
+        None
+    };
 
     let (mut out, mut err) = (io::stdout(), io::stderr());
-    let code = loop {
-        match read_frame(&mut s)? {
-            Some((STDOUT, d)) => {
-                out.write_all(&d)?;
-                out.flush()?;
-            }
-            Some((STDERR, d)) => {
-                err.write_all(&d)?;
-                err.flush()?;
-            }
-            Some((EXIT, d)) if d.len() == 4 => break i32::from_le_bytes(d.try_into().unwrap()),
-            Some((ERROR, d)) => {
-                done.store(true, Ordering::SeqCst);
-                return Err(io::Error::other(String::from_utf8_lossy(&d).into_owned()));
-            }
-            Some(_) => {}
-            None => break 255,
-        }
-    };
+    let res = engine.exec_stream(name, req, stdin_rx, resize_rx, &mut out, &mut err);
     done.store(true, Ordering::SeqCst);
-    Ok(code)
+    res
 }
 
-/// Run a command in the guest with `input` as stdin and return its stdout (for cp and helpers).
 fn exec_capture(
+    engine: &EngineClient,
     name: &str,
     argv: Vec<String>,
     user: Option<String>,
     input: Option<Box<dyn Read + Send>>,
 ) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
-    let mut s = UnixStream::connect(control_socket(name))?;
-    writeln!(s, "{{\"op\":\"exec\"}}")?;
     let req = ExecRequest {
         argv,
         user,
         ..Default::default()
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    // the supervisor already received the op line; the rest is the agent protocol
-    let code = osbx_proto::run_exec(s.try_clone()?, s, &req, input, &mut out, &mut err)?.code;
-    Ok((code, out, err))
+    engine.exec_capture(name, req, input)
 }
 
 /// Parse `NAME:/abs/path` or `NAME:C:\abs\path`, ignoring local Windows drive paths (`C:\foo`).
@@ -133,7 +112,6 @@ fn parse_sandbox_spec(s: &str) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
-    // Single ASCII letter followed by `\` or `/` is a local Windows drive path (`C:\...`, `C:/...`).
     if name.len() == 1
         && name.as_bytes()[0].is_ascii_alphabetic()
         && (rest.starts_with('\\') || rest.starts_with('/'))
@@ -152,11 +130,14 @@ fn parse_sandbox_spec(s: &str) -> Option<(String, String)> {
     }
 }
 
-fn is_windows_sandbox(name: &str) -> bool {
-    Record::load(name).is_ok_and(|r| r.guest_os == GuestOs::Windows)
+fn is_windows_sandbox(engine: &EngineClient, name: &str) -> bool {
+    engine
+        .get_sandbox(name)
+        .ok()
+        .flatten()
+        .is_some_and(|d| d.guest_os == GuestOsDto::Windows)
 }
 
-/// Normalize a guest path for a Windows sandbox (`C:/foo/bar` -> `C:\foo\bar`, `/foo` -> `C:\foo`).
 fn normalize_win_guest_path(p: &str) -> String {
     if p.starts_with('/') {
         format!(r"C:\{}", p.trim_start_matches('/').replace('/', "\\"))
@@ -180,95 +161,10 @@ fn win_parent_and_base(p: &str) -> (String, String) {
     }
 }
 
-/// Native agent-side copy into a Windows sandbox via `CP_PUT` (zero `tar.exe`/`powershell.exe`).
-/// Returns `Ok(None)` if the guest runs a legacy pre-W3 agent that rejects `CP_PUT`.
-fn cp_put_native(
-    name: &str,
-    path: String,
-    rename: Option<String>,
-    mut input: Box<dyn Read + Send>,
-) -> io::Result<Option<()>> {
-    let mut s = UnixStream::connect(control_socket(name))?;
-    writeln!(s, "{{\"op\":\"cp-put\"}}")?;
-    let req = CpRequest { path, rename };
-    write_frame(
-        &mut s,
-        CP_PUT,
-        &serde_json::to_vec(&req).map_err(io::Error::other)?,
-    )?;
-    let mut writer = s.try_clone()?;
-    let sender = std::thread::spawn(move || -> io::Result<()> {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            write_frame(&mut writer, STDIN, &buf[..n])?;
-        }
-        write_frame(&mut writer, STDIN_EOF, &[])
-    });
-    let res = match read_frame(&mut s)? {
-        Some((OK, _)) => Ok(Some(())),
-        Some((ERROR, msg)) => {
-            let text = String::from_utf8_lossy(&msg).into_owned();
-            if text.contains("unexpected frame") {
-                Ok(None)
-            } else {
-                Err(io::Error::other(format!(
-                    "copy into sandbox failed: {text}"
-                )))
-            }
-        }
-        other => Err(io::Error::other(format!(
-            "copy into sandbox failed: unexpected reply {other:?}"
-        ))),
-    };
-    drop(sender);
-    res
-}
-
-/// Native agent-side copy out of a Windows sandbox via `CP_GET` (zero `tar.exe`).
-/// Returns `Ok(None)` if the guest runs a legacy pre-W3 agent that rejects `CP_GET`.
-fn cp_get_native(name: &str, path: String) -> io::Result<Option<Vec<u8>>> {
-    let mut s = UnixStream::connect(control_socket(name))?;
-    writeln!(s, "{{\"op\":\"cp-get\"}}")?;
-    let req = CpRequest { path, rename: None };
-    write_frame(
-        &mut s,
-        CP_GET,
-        &serde_json::to_vec(&req).map_err(io::Error::other)?,
-    )?;
-    let mut data = Vec::new();
-    loop {
-        match read_frame(&mut s)? {
-            Some((STDOUT, chunk)) => data.extend_from_slice(&chunk),
-            Some((OK, _)) => return Ok(Some(data)),
-            Some((ERROR, msg)) => {
-                let text = String::from_utf8_lossy(&msg).into_owned();
-                if text.contains("unexpected frame") {
-                    return Ok(None);
-                }
-                return Err(io::Error::other(format!(
-                    "copy out of sandbox failed: {text}"
-                )));
-            }
-            Some(_) => {}
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "agent closed connection during cp-get",
-                ));
-            }
-        }
-    }
-}
-
 /// `osbx cp`: `src` or `dst` (exactly one) is `NAME:/abs/path` (or `NAME:C:\path` for Windows).
-pub fn cp(src: &str, dst: &str) -> io::Result<()> {
+pub fn cp(engine: &EngineClient, src: &str, dst: &str) -> io::Result<()> {
     match (parse_sandbox_spec(src), parse_sandbox_spec(dst)) {
         (None, Some((name, guest))) => {
-            // host -> guest: tar on the host, untar in the guest
             let host = std::path::Path::new(src);
             let (parent, base) = parent_and_base(host)?;
             let spawn_host_tar = || -> io::Result<std::process::Child> {
@@ -280,32 +176,38 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                     .stdout(std::process::Stdio::piped())
                     .spawn()
             };
-            if is_windows_sandbox(&name) {
+            if is_windows_sandbox(engine, &name) {
                 let win_guest = normalize_win_guest_path(&guest);
                 let is_dir_dst = guest.ends_with('/') || guest.ends_with('\\');
                 let (target, rename) = if is_dir_dst {
                     (win_guest.trim_end_matches('\\').to_owned(), String::new())
                 } else {
-                    let (par, leaf) = win_parent_and_base(&win_guest);
-                    (par, leaf)
+                    win_parent_and_base(&win_guest)
                 };
                 let base_str = base.to_string_lossy();
                 let rename_opt = (!rename.is_empty() && !rename.eq_ignore_ascii_case(&base_str))
                     .then(|| rename.clone());
                 let mut tar = spawn_host_tar()?;
                 let stdout = tar.stdout.take().unwrap();
-                let native = cp_put_native(&name, target.clone(), rename_opt, Box::new(stdout));
+                let native = engine.cp_put_native(
+                    &name,
+                    CpRequest {
+                        path: target.clone(),
+                        rename: rename_opt,
+                    },
+                    Box::new(stdout),
+                );
                 let _ = tar.wait();
                 if native?.is_some() {
                     return Ok(());
                 }
-                // Fallback for pre-W3 Windows templates that don't handle `CP_PUT`.
                 let mut tar = spawn_host_tar()?;
                 let stdout = tar.stdout.take().unwrap();
                 let ps_esc = |s: &str| s.replace('\'', "''");
                 let (code, _, err) = if rename.is_empty() || rename.eq_ignore_ascii_case(&base_str)
                 {
                     let _ = exec_capture(
+                        engine,
                         &name,
                         vec![
                             "powershell.exe".into(),
@@ -320,6 +222,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                         None,
                     );
                     exec_capture(
+                        engine,
                         &name,
                         vec![
                             r"C:\Windows\System32\tar.exe".into(),
@@ -334,6 +237,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                 } else {
                     let tmp = format!(r"C:\Windows\Temp\osbx-cp-{}", std::process::id());
                     let _ = exec_capture(
+                        engine,
                         &name,
                         vec![
                             "powershell.exe".into(),
@@ -348,6 +252,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                         None,
                     );
                     let (code, out, err) = exec_capture(
+                        engine,
                         &name,
                         vec![
                             r"C:\Windows\System32\tar.exe".into(),
@@ -373,6 +278,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                             ps_esc(&tmp),
                         );
                         exec_capture(
+                            engine,
                             &name,
                             vec![
                                 "powershell.exe".into(),
@@ -394,6 +300,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                 }
                 return Ok(());
             }
+
             let mut tar = spawn_host_tar()?;
             let stdout = tar.stdout.take().unwrap();
             let target = if guest.ends_with('/') {
@@ -409,13 +316,13 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
             let script = if rename.is_empty() || rename == base.to_string_lossy() {
                 format!("mkdir -p '{target}' && tar -x -C '{target}'")
             } else {
-                // copy under a new name: extract to a temp dir, then move
                 format!(
                     "t=$(mktemp -d) && tar -x -C \"$t\" && mkdir -p '{target}' && rm -rf '{guest}' && mv \"$t\"/'{}' '{guest}' && rmdir \"$t\"",
                     base.to_string_lossy()
                 )
             };
             let (code, _, err) = exec_capture(
+                engine,
                 &name,
                 vec!["/bin/sh".into(), "-c".into(), script],
                 None,
@@ -431,14 +338,14 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
             Ok(())
         }
         (Some((name, guest)), None) => {
-            // guest -> host: tar in the guest, untar on the host
-            let (gbase, code, data, err) = if is_windows_sandbox(&name) {
+            let (gbase, code, data, err) = if is_windows_sandbox(engine, &name) {
                 let win_guest = normalize_win_guest_path(&guest);
                 let (gparent, gbase) = win_parent_and_base(&win_guest);
-                if let Some(native_tar) = cp_get_native(&name, win_guest)? {
+                if let Some(native_tar) = engine.cp_get_native(&name, win_guest)? {
                     (gbase, 0, native_tar, Vec::new())
                 } else {
                     let (code, data, err) = exec_capture(
+                        engine,
                         &name,
                         vec![
                             r"C:\Windows\System32\tar.exe".into(),
@@ -464,6 +371,7 @@ pub fn cp(src: &str, dst: &str) -> io::Result<()> {
                         .to_owned(),
                 );
                 let (code, data, err) = exec_capture(
+                    engine,
                     &name,
                     vec![
                         "tar".into(),
@@ -576,7 +484,6 @@ mod tests {
             parse_sandbox_spec("winbox:C:/workspace/a.txt"),
             Some(("winbox".into(), "C:/workspace/a.txt".into()))
         );
-        // Local Windows drive paths must NOT be treated as sandbox specs!
         assert_eq!(parse_sandbox_spec(r"C:\Users\me\file.txt"), None);
         assert_eq!(parse_sandbox_spec("D:/data/file.txt"), None);
         assert_eq!(parse_sandbox_spec("./local.txt"), None);
