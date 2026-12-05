@@ -82,11 +82,15 @@ done
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BIN="$TARGET_DIR/release/osbx"
+BIN_ENGINE="$TARGET_DIR/release/osbxd"
+BIN_SECRETS="$TARGET_DIR/release/osbx-secretsd"
 if [ "$SKIP_BUILD" = 0 ]; then
-  echo "==> building osbx $VERSION (release)"
-  ( cd "$REPO_ROOT" && OSBX_VERSION="$VERSION" cargo build --release -p osbx-cli )
+  echo "==> building osbx, osbxd, osbx-secretsd $VERSION (release)"
+  ( cd "$REPO_ROOT" && OSBX_VERSION="$VERSION" cargo build --release -p osbx-cli -p osbx-engine -p osbx-secretsd )
 fi
 [ -x "$BIN" ] || { echo "error: $BIN not found (omit --skip-build)" >&2; exit 1; }
+[ -x "$BIN_ENGINE" ] || { echo "error: $BIN_ENGINE not found (omit --skip-build)" >&2; exit 1; }
+[ -x "$BIN_SECRETS" ] || { echo "error: $BIN_SECRETS not found (omit --skip-build)" >&2; exit 1; }
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -94,6 +98,8 @@ STAGE="$WORK/pkg"
 
 echo "==> staging Debian package osbx $VERSION ($DEB_ARCH)"
 install -Dm0755 "$BIN" "$STAGE/usr/bin/osbx"
+install -Dm0755 "$BIN_ENGINE" "$STAGE/usr/bin/osbxd"
+install -Dm0755 "$BIN_SECRETS" "$STAGE/usr/bin/osbx-secretsd"
 install -Dm0644 "$ASSETS/vmlinuz" "$STAGE/usr/share/osbx/guest/vmlinuz"
 install -Dm0644 "$ASSETS/initramfs.cpio.gz" "$STAGE/usr/share/osbx/guest/initramfs.cpio.gz"
 install -Dm0755 "$ASSETS/osbx-agent" "$STAGE/usr/share/osbx/guest/osbx-agent"

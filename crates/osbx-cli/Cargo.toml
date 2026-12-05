@@ -1,6 +1,6 @@
 [package]
 name = "osbx-cli"
-description = "osbx command-line interface"
+description = "osbx thin command-line interface (local and remote engines)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,38 +11,31 @@ name = "osbx"
 path = "src/main.rs"
 
 [dependencies]
+osbx-api = { path = "../osbx-api" }
 osbx-policy.workspace = true
 osbx-spec.workspace = true
 osbx-secrets = { path = "../osbx-secrets" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml_ng = "0.10"
 osbx-kit = { path = "../osbx-kit" }
 osbx-env = { path = "../osbx-env" }
 osbx-compose = { path = "../osbx-compose" }
-osbx-vmm = { path = "../osbx-vmm" }
-clap.workspace = true
-
-# Sandboxes: hosts with a hypervisor backend.
-[target.'cfg(any(target_os = "linux", windows))'.dependencies]
-sha2 = "0.10"
-tar = { version = "0.4", default-features = false }
-flate2 = "1"
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 osbx-proto = { path = "../osbx-proto" }
-osbx-sandbox = { path = "../osbx-sandbox" }
-osbx-image = { path = "../osbx-image" }
-osbx-proxy = { path = "../osbx-proxy" }
+clap.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["sync"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
 
-[target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
+[dev-dependencies]
+bytes = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync"] }
 
 [lints.rust]
 # Terminal handling (raw mode, window size) needs a few OS calls: unsafe is denied crate-wide

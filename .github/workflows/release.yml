@@ -113,23 +113,27 @@ jobs:
       - name: Build guest assets
         run: ./guest/build-assets.sh --with-osbx --with-windows-agent --with-ovmf
 
-      - name: Build osbx CLI (release)
+      - name: Build osbx CLI, engine (osbxd), and secrets daemon (release)
         env:
           OSBX_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          cargo build --release -p osbx-cli
-          BUILT_VERSION=$(./target/release/osbx --version)
-          echo "Built binary reports: $BUILT_VERSION"
-          if [ "$BUILT_VERSION" != "osbx $OSBX_VERSION" ]; then
-            echo "::error::Expected 'osbx $OSBX_VERSION', got '$BUILT_VERSION'"
-            exit 1
-          fi
+          cargo build --release -p osbx-cli -p osbx-engine -p osbx-secretsd
+          for bin in osbx osbxd osbx-secretsd; do
+            BUILT_VERSION=$(./target/release/$bin --version)
+            echo "Built binary reports: $BUILT_VERSION"
+            if [ "$BUILT_VERSION" != "$bin $OSBX_VERSION" ]; then
+              echo "::error::Expected '$bin $OSBX_VERSION', got '$BUILT_VERSION'"
+              exit 1
+            fi
+          done
           sccache --show-stats || true
 
       - name: Bundle build outputs for packaging jobs
         run: |
           tar -cf osbx-build.tar \
             target/release/osbx \
+            target/release/osbxd \
+            target/release/osbx-secretsd \
             guest/assets/vmlinuz \
             guest/assets/initramfs.cpio.gz \
             guest/assets/osbx-agent \

@@ -1,0 +1,24 @@
+[package]
+name = "osbx-secretsd"
+description = "Standalone secrets service daemon for osbx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "osbx-secretsd"
+path = "src/main.rs"
+
+[dependencies]
+osbx-api = { path = "../osbx-api" }
+osbx-policy.workspace = true
+osbx-secrets = { path = "../osbx-secrets" }
+clap.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync"] }
+
+[lints]
+workspace = true

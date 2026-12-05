@@ -7,11 +7,13 @@
 //!   Flatpak data dir) when `/dev/kvm`, OVMF, and a Windows template are present, skipping cleanly
 //!   with a note in environments without a Windows template.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-fn osbx_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_osbx")
+fn osbx_bin() -> &'static std::path::Path {
+    common::osbx_bin()
 }
 
 struct TempDir(PathBuf);
@@ -180,6 +182,7 @@ mod live_win11 {
         home: PathBuf,
         assets: PathBuf,
         sandbox_name: String,
+        _daemons: common::LocalDaemons,
     }
 
     impl WinEnv {
@@ -346,11 +349,14 @@ sandboxes:
         )
         .unwrap();
 
+        let daemons =
+            common::LocalDaemons::start(&home, &[("OSBX_ASSETS", assets.to_str().unwrap())]);
         let env = WinEnv {
             base: base.clone(),
             home: home.clone(),
             assets,
             sandbox_name: "win-w3-e2e".into(),
+            _daemons: daemons,
         };
 
         // Boot #1: create CoW clone, hot-install current W3 osbx-agent.exe + enable Client-ProjFS.

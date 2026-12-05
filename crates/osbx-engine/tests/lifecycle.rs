@@ -4,12 +4,15 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 struct Env {
     home: PathBuf,
     assets: PathBuf,
+    _daemons: common::LocalDaemons,
 }
 
 impl Drop for Env {
@@ -24,7 +27,7 @@ impl Drop for Env {
 
 impl Env {
     fn osbx(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_osbx"))
+        Command::new(common::osbx_bin())
             .args(args)
             .env("OSBX_HOME", &self.home)
             .env("OSBX_ASSETS", &self.assets)
@@ -102,10 +105,13 @@ fn setup(tag: &str) -> Option<(Env, PathBuf)> {
         "-m",
         "init",
     ]);
+    let home = base.join("home");
+    let daemons = common::LocalDaemons::start(&home, &[("OSBX_ASSETS", assets.to_str().unwrap())]);
     Some((
         Env {
-            home: base.join("home"),
+            home,
             assets,
+            _daemons: daemons,
         },
         repo,
     ))
@@ -263,10 +269,8 @@ fn kits_compose_and_apply_through_the_cli() {
         return;
     };
     let base = repo.parent().unwrap().to_path_buf();
-    let kvm = Command::new(env!("CARGO_BIN_EXE_osbx"))
-        .args(["vmm", "probe", "--require-nested"])
-        .output()
-        .unwrap()
+    let kvm = env
+        .osbx(&["vmm", "probe", "--require-nested"])
         .status
         .success();
     let kit_dir = base.join("kits/testkit");

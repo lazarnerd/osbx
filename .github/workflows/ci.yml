@@ -20,13 +20,14 @@ jobs:
             cargo_scope: --workspace
           - os: windows-2022
             cargo_scope: --workspace
-          # macOS Hypervisor.framework backend not yet implemented: test portable crates + CLI stub.
+          # macOS Hypervisor.framework backend not yet implemented: test portable crates + thin CLI + secretsd.
           - os: macos-15
-            cargo_scope: --workspace --exclude osbx-sandbox --exclude osbx-image
-          # Linux aarch64 VMM backend not yet implemented: test arch-neutral crates + guest agent.
+            cargo_scope: --workspace --exclude osbx-sandbox --exclude osbx-image --exclude osbx-engine
+          # Linux aarch64 VMM backend not yet implemented: test arch-neutral crates + thin CLI + secretsd + guest agent.
           - os: ubuntu-24.04-arm
-            cargo_scope: --workspace --exclude osbx-vmm --exclude osbx-sandbox --exclude osbx-image --exclude osbx-cli
+            cargo_scope: --workspace --exclude osbx-vmm --exclude osbx-sandbox --exclude osbx-image --exclude osbx-engine
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

@@ -1,10 +1,12 @@
 //! `osbx windows sources`, `fetch` and the installer options of `build-base`. Nothing here
 //! downloads; the download logic itself is tested against a local server in `winiso`.
 
+mod common;
+
 use std::process::{Command, Output};
 
 fn osbx(home: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_osbx"))
+    Command::new(common::osbx_bin())
         .args(args)
         .env("OSBX_HOME", home)
         .stdin(std::process::Stdio::null())
@@ -56,21 +58,28 @@ mod commands {
     use super::*;
     use std::path::PathBuf;
 
-    struct Home(PathBuf);
+    struct Home {
+        dir: PathBuf,
+        _daemons: common::LocalDaemons,
+    }
     impl Home {
         fn new(tag: &str) -> Self {
             let p = std::env::temp_dir().join(format!("osbx-winiso-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(p.join("templates")).unwrap();
-            Self(p)
+            let daemons = common::LocalDaemons::start(&p, &[]);
+            Self {
+                dir: p,
+                _daemons: daemons,
+            }
         }
         fn run(&self, args: &[&str]) -> Output {
-            osbx(self.0.to_str().unwrap(), args)
+            osbx(self.dir.to_str().unwrap(), args)
         }
     }
     impl Drop for Home {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -91,7 +100,7 @@ mod commands {
         let out = h.run(&["windows", "fetch", "win11"]);
         assert!(!out.status.success());
         assert!(stderr(&out).contains("--accept-eula"), "{}", stderr(&out));
-        assert!(!h.0.join("iso-cache").exists());
+        assert!(!h.dir.join("iso-cache").exists());
         let out = h.run(&["windows", "fetch", "win95"]);
         assert!(
             stderr(&out).contains("available: win11"),
@@ -117,14 +126,14 @@ mod commands {
             assert!(!out.status.success());
             assert!(stderr(&out).contains(want), "{}", stderr(&out));
         }
-        assert!(!h.0.join("iso-cache").exists());
+        assert!(!h.dir.join("iso-cache").exists());
     }
 
     #[test]
     fn build_base_does_not_replace_templates_silently() {
         let h = Home::new("replace");
         for e in ["json", "qcow2", "vars.fd"] {
-            std::fs::write(h.0.join(format!("templates/t.{e}")), b"{}").unwrap();
+            std::fs::write(h.dir.join(format!("templates/t.{e}")), b"{}").unwrap();
         }
         let out = h.run(&[
             "windows",
@@ -145,6 +154,9 @@ mod commands {
             "missing.iso",
         ]);
         assert!(stderr(&out).contains("ISO not found"), "{}", stderr(&out));
-        assert_eq!(std::fs::read(h.0.join("templates/t.qcow2")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(h.dir.join("templates/t.qcow2")).unwrap(),
+            b"{}"
+        );
     }
 }

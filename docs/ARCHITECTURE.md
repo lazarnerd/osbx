@@ -6,6 +6,12 @@ flows (create, start, exec, egress), then the VMM and the guest at the bottom.
 ## 1. System context
 
 ```mermaid
+---
+config:
+  theme: redux-dark-color
+  look: classic
+  layout: layered
+---
 flowchart LR
     user(["Developer / agent user"])
     subgraph host["Host: Linux (KVM) or Windows (WHP)"]
@@ -29,15 +35,16 @@ flowchart LR
     guest -->|"all egress via vsock"| sup
     sup -->|"policy-checked,<br/>credentials injected"| internet
 
-    classDef ext fill:#eef,stroke:#88a
-    class registry,internet ext
 ```
 
 ## 2. Crates
 
 ```mermaid
 flowchart TD
-    cli["osbx-cli<br/>CLI, supervisor, kits, images"]
+    cli["osbx-cli<br/>thin osbx CLI, compose/env, contexts"]
+    api["osbx-api<br/>v1 HTTP/1.1 + Upgrade protocol,<br/>TLS + Bearer auth, local IPC, clients"]
+    secd["osbx-secretsd<br/>standalone secrets daemon"]
+    engine["osbx-engine<br/>osbxd daemon, supervisor,<br/>kits, images, Windows builders"]
     sandbox["osbx-sandbox<br/>VM + agent + proxy"]
     image["osbx-image<br/>OCI client, rootfs builders"]
     vmm["osbx-vmm<br/>VMM: KVM / WHP backends,<br/>virtio, FUSE server, probe"]
@@ -49,9 +56,12 @@ flowchart TD
     compose["osbx-compose<br/>osbx-compose.yml"]
     spec["osbx-spec<br/>canonical verbose IR"]
     proto["osbx-proto<br/>host/guest framing"]
-    agent["osbx-agent<br/>in-guest PID 1<br/>static musl"]
+    agent["osbx-agent<br/>in-guest PID 1<br/>static musl / Win32"]
 
-    cli --> sandbox & image & kit & env & compose & spec & proxy & secrets & policy & vmm & proto
+    cli --> api & kit & env & compose & spec & secrets & policy & proto
+    secd --> api & secrets & policy
+    engine --> api & sandbox & image & kit & spec & proxy & secrets & policy & vmm & proto
+    api --> proto & policy & secrets & spec
     env & compose --> spec
     spec --> policy
     image --> sandbox & vmm & proto & policy & proxy
@@ -67,17 +77,26 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-    subgraph cliproc["osbx process (short-lived)"]
-        cmds["create / start / stop / rm / ls<br/>exec / cp / ports / policy / secret / env run"]
-        images["images.rs<br/>native or docker backend"]
-        kits["kits.rs<br/>load, compose, select capabilities"]
-        sys["sys.rs<br/>OS differences: sockets, console,<br/>detach, private files"]
+    subgraph cliproc["osbx process (portable thin CLI: Linux / Windows / macOS)"]
+        cmds["create / start / stop / rm / ls / exec / cp<br/>ports / policy / secret / env / compose / context"]
+        ctty["sys.rs + client.rs<br/>terminal raw mode, resize, tar cp"]
     end
 
-    subgraph supproc["osbx __supervise NAME (detached, long-lived)"]
-        ctl["control socket server<br/>status, exec, publish, pending,<br/>reload-policy, stop"]
+    subgraph secdproc["osbx-secretsd (local IPC or remote HTTPS + Bearer)"]
+        sapi["Secrets API v1<br/>secrets CRUD, probe, resolve, OAuth, bindings"]
+        sfiles[("secrets.json + credentials.yaml")]
+    end
+
+    subgraph engproc["osbxd daemon (local IPC or remote HTTPS + Bearer)"]
+        eapi["Engine API v1<br/>JSON + NDJSON progress + Upgrade: osbx-proto"]
+        images["images.rs<br/>native or docker backend"]
+        kits["kits.rs<br/>load, compose, select capabilities"]
+    end
+
+    subgraph supproc["osbxd __supervise NAME (detached, one per sandbox)"]
+        ctl["control socket server<br/>status, exec, cp, publish, pending,<br/>reload-policy, stop"]
         life["kit lifecycle@1<br/>files, install, startup hooks"]
-        creds["StoreCredentials<br/>kit + built-in services, OAuth"]
+        creds["StoreCredentials<br/>calls osbx-secretsd via SecretsClient"]
         subgraph sb["osbx_sandbox::Sandbox"]
             vmh["osbx_vmm::Vm<br/>vCPU threads + devices"]
             px["Policy proxy<br/>tokio runtime"]
@@ -85,17 +104,23 @@ flowchart TB
         end
     end
 
-    files[("$OSBX_HOME<br/>sandboxes/NAME/root.img, ca.*, sandbox.json<br/>images/*.img, oci/blobs, secrets, policy.json")]
+    files[("$OSBX_HOME<br/>sandboxes/NAME/root.img, ca.*, sandbox.json<br/>images/*.img, oci/blobs, templates, policy.json")]
 
-    cmds --> images & kits
-    cmds -->|"spawn + wait ready"| supproc
-    cmds <-->|"JSON line, then agent frames"| ctl
+    cmds --> ctty
+    cmds -->|"Unix/NamedPipe or HTTPS+Bearer"| eapi
+    cmds -->|"Unix/NamedPipe or HTTPS+Bearer"| sapi
+    eapi --> images & kits
+    eapi -->|"spawn + wait ready"| supproc
+    eapi <-->|"splice Upgrade: osbx-proto"| ctl
+    eapi -->|"bindings check"| sapi
     ctl --> vs
     vs -->|"port 3128 egress"| px
     px --> creds
+    creds -->|"resolve / oauth"| sapi
     life --> vs
-    cmds --> files
+    eapi --> files
     supproc --> files
+    sapi --> sfiles
 ```
 
 ## 4. Sandbox lifecycle

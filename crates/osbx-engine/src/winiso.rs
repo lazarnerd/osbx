@@ -41,6 +41,13 @@ pub struct Source {
     terms: Option<&'static str>,
 }
 
+impl Source {
+    /// License terms URL, if acceptance is required before downloading.
+    pub fn terms_url(&self) -> Option<&'static str> {
+        self.terms
+    }
+}
+
 /// Everything `osbx windows fetch` can download.
 pub const SOURCES: &[Source] = &[
     Source {

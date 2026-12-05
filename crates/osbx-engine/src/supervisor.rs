@@ -1,4 +1,4 @@
-//! The per-sandbox supervisor: a detached `osbx __supervise <name>` process that owns the
+//! The per-sandbox supervisor: a detached `osbxd __supervise <name>` process that owns the
 //! microVM and serves `sandboxes/<name>/control.sock`.
 //!
 //! Requests are one JSON line, `{"op": ...}`. `exec` is followed by the agent protocol: the
@@ -8,11 +8,13 @@ use crate::state::{
     GuestOs, Record, StoredPolicy, WorkspaceMode, assets_dir, control_socket, sandbox_dir,
 };
 use crate::sys::{LocalListener as UnixListener, LocalStream as UnixStream};
+use osbx_api::SecretsClient;
+use osbx_api::types::{OAuthTokensDto, SecretScopeDto};
 use osbx_policy::PolicySet;
 use osbx_proto::{EXEC, ExecRequest, read_frame, write_frame};
 use osbx_proxy::{Ca, Credentials};
 use osbx_sandbox::{Sandbox, SandboxConfig, Share};
-use osbx_secrets::{FileStore, InjectRule, Resolver, builtin_services};
+use osbx_secrets::{InjectRule, builtin_services};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
@@ -23,27 +25,17 @@ use std::time::Duration;
 /// Guest path where clone mode exposes the host repository.
 pub const CLONE_SOURCE: &str = "/run/sandbox/source";
 
-/// Credentials from the osbx secret store, presented per kit-declared rules first, then per
+/// Credentials resolved via `osbx-secretsd`, presented per kit-declared rules first, then per
 /// built-in service rules. Supports optional per-account routing (`service:account`) and
 /// per-sandbox credential allowlists (`allowed_secrets`).
 struct StoreCredentials {
-    resolver: Resolver<FileStore>,
-    store: FileStore,
+    secrets: SecretsClient,
     sandbox: String,
     kit: Vec<crate::kits::KitCredential>,
     /// When `credentials.yaml` exists, only bound `(service, mechanism, host)` tuples are injected.
     bindings: Option<osbx_secrets::Bindings>,
     /// When `Some`, only listed `service` / `service:account` grants may be injected or saved.
     allowed_secrets: Option<Vec<String>>,
-}
-
-/// Where a service's OAuth tokens live on the host (`oauth/<service>` or `oauth/<service>:<account>`).
-/// `osbx secret rm oauth/<service>[:<account>]` logs out.
-fn oauth_key(service: &str, account: Option<&str>) -> String {
-    match account.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(acc) => format!("oauth/{service}:{acc}"),
-        None => format!("oauth/{service}"),
-    }
 }
 
 fn secret_key(service: &str, account: Option<&str>) -> String {
@@ -69,33 +61,13 @@ impl StoreCredentials {
     }
 }
 
-/// Read stored OAuth tokens.
-fn load_oauth(
-    store: &FileStore,
-    service: &str,
-    account: Option<&str>,
-) -> Option<osbx_proxy::OAuthTokens> {
-    use osbx_secrets::{Scope, SecretStore, Source};
-    let entry = store
-        .get(&Scope::Global, &oauth_key(service, account))
-        .ok()??;
-    let Source::Value(json) = entry.source else {
-        return None;
-    };
-    let v: Value = serde_json::from_str(&json).ok()?;
-    Some(osbx_proxy::OAuthTokens {
-        access_token: v["access_token"].as_str()?.to_owned(),
-        refresh_token: v["refresh_token"].as_str().map(str::to_owned),
-        expires_at_ms: v["expires_at_ms"].as_u64(),
-        scopes: v["scopes"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
+fn dto_to_proxy_oauth(t: OAuthTokensDto) -> osbx_proxy::OAuthTokens {
+    osbx_proxy::OAuthTokens {
+        access_token: t.access_token,
+        refresh_token: t.refresh_token,
+        expires_at_ms: t.expires_at_ms,
+        scopes: t.scopes,
+    }
 }
 
 impl Credentials for StoreCredentials {
@@ -147,7 +119,11 @@ impl Credentials for StoreCredentials {
         if !self.is_granted(service, account) {
             return None;
         }
-        load_oauth(&self.store, service, account)
+        self.secrets
+            .oauth_get(service, account)
+            .ok()
+            .flatten()
+            .map(dto_to_proxy_oauth)
     }
 
     fn oauth_save(&self, service: &str, t: &osbx_proxy::OAuthTokens) {
@@ -160,7 +136,6 @@ impl Credentials for StoreCredentials {
         account: Option<&str>,
         t: &osbx_proxy::OAuthTokens,
     ) {
-        use osbx_secrets::{Refresh, Scope, SecretStore, Source, Stored};
         if !self.is_granted(service, account) {
             eprintln!(
                 "oauth: refusing to store login for {} (not granted to sandbox {})",
@@ -169,15 +144,16 @@ impl Credentials for StoreCredentials {
             );
             return;
         }
-        let json = json!({"access_token": t.access_token, "refresh_token": t.refresh_token, "expires_at_ms": t.expires_at_ms, "scopes": t.scopes});
-        let entry = Stored {
-            source: Source::Value(json.to_string()),
-            refresh: Refresh::Default,
+        let dto = OAuthTokensDto {
+            access_token: t.access_token.clone(),
+            refresh_token: t.refresh_token.clone(),
+            expires_at_ms: t.expires_at_ms,
+            scopes: t.scopes.clone(),
         };
-        let key = oauth_key(service, account);
-        match self.store.set(&Scope::Global, &key, entry) {
-            Ok(()) => eprintln!("oauth: login for {key} stored on the host"),
-            Err(e) => eprintln!("oauth: could not store the {key} login: {e}"),
+        let label = secret_key(service, account);
+        match self.secrets.oauth_save(service, account, dto) {
+            Ok(()) => eprintln!("oauth: login for {label} stored in secrets service"),
+            Err(e) => eprintln!("oauth: could not store the {label} login: {e}"),
         }
     }
 
@@ -206,7 +182,7 @@ impl Credentials for StoreCredentials {
                 continue;
             }
             let key = secret_key(&kc.service, account);
-            if let Ok(Some(secret)) = self.resolver.resolve(&self.sandbox, &key) {
+            if let Ok(Some(secret)) = self.secrets.resolve(&self.sandbox, &key) {
                 let rules = kc
                     .inject
                     .iter()
@@ -234,7 +210,7 @@ impl Credentials for StoreCredentials {
                 continue;
             }
             let key = secret_key(svc.name, account);
-            match self.resolver.resolve(&self.sandbox, &key) {
+            match self.secrets.resolve(&self.sandbox, &key) {
                 Ok(Some(secret)) => return Some((rules, secret)),
                 Ok(None) => {}
                 Err(e) => eprintln!("credential {key} unavailable: {e}"),
@@ -329,10 +305,11 @@ struct State {
     pending: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
     ports: Mutex<Vec<(SocketAddr, u16)>>,
     launch_env: BTreeMap<String, String>,
+    default_cwd: Option<String>,
 }
 
 /// Run the supervisor for `name` (does not return until the sandbox stops).
-pub fn supervise(name: &str) -> io::Result<()> {
+pub fn supervise(name: &str, secrets: &SecretsClient) -> io::Result<()> {
     let rec = Record::load(name)?;
     let dir = sandbox_dir(name);
     let assets = assets_dir();
@@ -361,15 +338,10 @@ pub fn supervise(name: &str) -> io::Result<()> {
     let policy = Arc::new(RwLock::new(
         effective_policy(&rec, "runtime").map_err(io::Error::other)?,
     ));
-    let store = FileStore::open(crate::state::home().join("secrets"))
-        .map_err(|e| io::Error::other(e.to_string()))?;
     let kit_creds = crate::kits::credentials(&rec.kits);
-    let oauth_store = FileStore::open(crate::state::home().join("secrets"))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let bindings = crate::state::load_bindings()?;
+    let bindings = secrets.load_bindings()?;
     let credentials = Arc::new(StoreCredentials {
-        resolver: Resolver::new(store),
-        store: oauth_store,
+        secrets: secrets.clone(),
         sandbox: name.to_owned(),
         kit: kit_creds.clone(),
         bindings,
@@ -486,18 +458,12 @@ pub fn supervise(name: &str) -> io::Result<()> {
     // login, a stray `ANTHROPIC_API_KEY=proxy-managed` makes the agent prefer a key the proxy
     // cannot present over its working OAuth login.
     {
-        let secrets_dir = crate::state::home().join("secrets");
-        let open = || FileStore::open(&secrets_dir).map_err(|e| io::Error::other(e.to_string()));
-        let stored_keys: Vec<String> = {
-            use osbx_secrets::SecretStore;
-            open()?
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, k)| k)
-                .collect()
-        };
-        let probe = Resolver::new(open()?);
+        let stored_keys: Vec<String> = secrets
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.service)
+            .collect();
         let granted = |key: &str| {
             rec.allowed_secrets.as_deref().is_none_or(|a| {
                 a.iter().any(|g| {
@@ -509,6 +475,29 @@ pub fn supervise(name: &str) -> io::Result<()> {
                 })
             })
         };
+        let mut candidate_keys: Vec<String> = Vec::new();
+        for kc in &kit_creds {
+            let prefix = format!("{}:", kc.service);
+            for k in std::iter::once(kc.service.clone()).chain(
+                stored_keys
+                    .iter()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned(),
+            ) {
+                if granted(&k) && !candidate_keys.contains(&k) {
+                    candidate_keys.push(k);
+                }
+            }
+        }
+        let present: std::collections::BTreeSet<String> = if candidate_keys.is_empty() {
+            Default::default()
+        } else {
+            secrets
+                .probe(name, candidate_keys)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
         for kc in &kit_creds {
             let prefix = format!("{}:", kc.service);
             let has_api_key = std::iter::once(kc.service.clone())
@@ -519,7 +508,7 @@ pub fn supervise(name: &str) -> io::Result<()> {
                         .cloned(),
                 )
                 .filter(|k| granted(k))
-                .any(|k| matches!(probe.resolve(name, &k), Ok(Some(_))));
+                .any(|k| present.contains(&k));
             env.insert(
                 format!(
                     "SBX_CRED_{}_MODE",
@@ -669,7 +658,7 @@ pub fn supervise(name: &str) -> io::Result<()> {
         let _ = sb.shutdown(Duration::from_secs(10));
         return Err(e);
     }
-    write_oauth_files(&sb, &rec, &kit_creds);
+    write_oauth_files(&sb, &rec, &kit_creds, secrets);
 
     // kit port@1: publish declared TCP ports on loopback with an ephemeral host port
     let mut initial_ports = Vec::new();
@@ -704,6 +693,7 @@ pub fn supervise(name: &str) -> io::Result<()> {
         pending,
         ports: Mutex::new(initial_ports),
         launch_env,
+        default_cwd: rec.default_cwd(),
     });
 
     // If the guest dies on its own, clean up and exit.
@@ -1087,17 +1077,19 @@ fn first_boot_setup(sb: &Sandbox, rec: &Record, ca_pem: &str) {
 /// For every kit OAuth credential with a login stored on the host (unscoped or per-account),
 /// write the agent's credential file with placeholders and the real expiry, so the agent starts
 /// logged in across sandbox resets.
-fn write_oauth_files(sb: &Sandbox, rec: &Record, creds: &[crate::kits::KitCredential]) {
-    use osbx_secrets::{Scope, SecretStore};
-    let Ok(store) = FileStore::open(crate::state::home().join("secrets")) else {
-        return;
-    };
-    let stored_oauth_keys: Vec<String> = store
+fn write_oauth_files(
+    sb: &Sandbox,
+    rec: &Record,
+    creds: &[crate::kits::KitCredential],
+    secrets: &SecretsClient,
+) {
+    let stored_oauth_keys: Vec<String> = secrets
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(scope, key)| {
-            (scope == Scope::Global && key.starts_with("oauth/")).then_some(key)
+        .filter_map(|m| {
+            (m.scope == SecretScopeDto::Global && m.service.starts_with("oauth/"))
+                .then_some(m.service)
         })
         .collect();
     for kc in creds {
@@ -1112,7 +1104,11 @@ fn write_oauth_files(sb: &Sandbox, rec: &Record, creds: &[crate::kits::KitCreden
             &stored_oauth_keys,
         );
         for (account, path) in targets {
-            let Some(t) = load_oauth(&store, &kc.service, account.as_deref()) else {
+            let Some(t) = secrets
+                .oauth_get(&kc.service, account.as_deref())
+                .ok()
+                .flatten()
+            else {
                 continue;
             };
             let Some(doc) =
@@ -1499,6 +1495,9 @@ fn relay_exec(mut client: UnixStream, st: &State) {
     };
     for (k, v) in st.sb.default_env().iter().chain(st.launch_env.iter()) {
         req.env.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    if req.cwd.is_none() {
+        req.cwd = st.default_cwd.clone();
     }
     let mut agent = match st.sb.agent_connection() {
         Ok(a) => a,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/osbx-policy", "crates/osbx-spec", "crates/osbx-cli", "crates/osbx-kit", "crates/osbx-secrets", "crates/osbx-proxy", "crates/osbx-env", "crates/osbx-compose", "crates/osbx-vmm", "crates/osbx-proto", "crates/osbx-agent", "crates/osbx-sandbox", "crates/osbx-image"]
+members = ["crates/osbx-policy", "crates/osbx-spec", "crates/osbx-api", "crates/osbx-secretsd", "crates/osbx-engine", "crates/osbx-cli", "crates/osbx-kit", "crates/osbx-secrets", "crates/osbx-proxy", "crates/osbx-env", "crates/osbx-compose", "crates/osbx-vmm", "crates/osbx-proto", "crates/osbx-agent", "crates/osbx-sandbox", "crates/osbx-image"]
 exclude = ["third_party"]
 
 [workspace.package]

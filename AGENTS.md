@@ -10,7 +10,7 @@
 - Before committing or opening a PR, verify all three gates pass:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
-  - `cargo clippy -p osbx-vmm -p osbx-sandbox -p osbx-agent -p osbx-cli --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
+  - `cargo clippy -p osbx-vmm -p osbx-sandbox -p osbx-agent -p osbx-api -p osbx-secretsd -p osbx-engine -p osbx-cli --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
 
 ## Windows Sandbox Architecture & License Hygiene
 - **Apache-2.0 hygiene:** Never statically link, embed, or redistribute GPLv3/LGPL-3.0 drivers or libraries (WinFsp, Dokany). Dynamically load optional guest DLLs at runtime (`LoadLibraryW`/`GetProcAddress`) or spawn out-of-process (`virtiofs.exe`). Never introduce SMB/Samba.

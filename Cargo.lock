@@ -838,14 +838,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "osbx-api"
+version = "0.0.9"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "osbx-policy",
+ "osbx-proto",
+ "osbx-secrets",
+ "osbx-spec",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "osbx-cli"
 version = "0.0.9"
 dependencies = [
+ "bytes",
  "clap",
- "flate2",
+ "hyper",
+ "hyper-util",
  "libc",
+ "osbx-api",
  "osbx-compose",
  "osbx-env",
+ "osbx-kit",
+ "osbx-policy",
+ "osbx-proto",
+ "osbx-secrets",
+ "osbx-spec",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "osbx-compose"
+version = "0.0.9"
+dependencies = [
+ "osbx-spec",
+ "regex",
+ "serde",
+ "serde_yaml_ng",
+]
+
+[[package]]
+name = "osbx-engine"
+version = "0.0.9"
+dependencies = [
+ "bytes",
+ "clap",
+ "flate2",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "osbx-api",
  "osbx-image",
  "osbx-kit",
  "osbx-policy",
@@ -864,16 +923,6 @@ dependencies = [
  "uds_windows",
  "ureq",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "osbx-compose"
-version = "0.0.9"
-dependencies = [
- "osbx-spec",
- "regex",
- "serde",
- "serde_yaml_ng",
 ]
 
 [[package]]
@@ -969,6 +1018,20 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
+]
+
+[[package]]
+name = "osbx-secretsd"
+version = "0.0.9"
+dependencies = [
+ "clap",
+ "hyper",
+ "osbx-api",
+ "osbx-policy",
+ "osbx-secrets",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1363,6 +1426,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1528,6 +1601,7 @@ dependencies = [
  "libc",
  "mio 1.2.5",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
