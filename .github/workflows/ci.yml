@@ -27,6 +27,7 @@ jobs:
           - os: ubuntu-24.04-arm
             cargo_scope: --workspace --exclude osbx-vmm --exclude osbx-sandbox --exclude osbx-image --exclude osbx-engine
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
