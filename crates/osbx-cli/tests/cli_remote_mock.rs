@@ -21,6 +21,7 @@ use osbx_proto::{EXEC, EXIT, ExecRequest, STDOUT};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -189,6 +190,15 @@ async fn handle_mock_engine(st: Arc<MockEngine>, req: Request<Incoming>) -> Resp
                         let out = format!("remote-exec:{}\n", exec_req.argv.join(" "));
                         let _ = write_frame_async(&mut io, STDOUT, out.as_bytes()).await;
                         let _ = write_frame_async(&mut io, EXIT, &0i32.to_le_bytes()).await;
+                        let _ = io.shutdown().await;
+                        // Drain remaining client bytes (e.g. STDIN_EOF) until peer close so
+                        // Windows does not emit TCP RST (WSAECONNRESET 10054) while the client
+                        // is still reading STDOUT/EXIT.
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                            let mut drain = [0u8; 256];
+                            while matches!(io.read(&mut drain).await, Ok(n) if n > 0) {}
+                        })
+                        .await;
                     }
                 }
             });
